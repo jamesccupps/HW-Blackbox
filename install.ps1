@@ -79,6 +79,8 @@ $AppsKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\HWBlackbox
 $ToastKey = 'HKLM:\SOFTWARE\Classes\AppUserModelId\HWBlackbox'                        # (its notifications' name)
 $Stage = "$Dest.new"                        # (the new program, copied and checked before the old one is touched)
 $Old = "$Dest.old"
+$script:MoveWait = 10                       # (seconds the installed folder may refuse to move aside, then copied over)
+$script:RenameWait = 60                     # (seconds the new folder may refuse its rename: an antivirus scanning it)
 $script:failed = @()
 $script:warned = @()
 # The report: -Report's file (the updater's, in the data folder), else logs\install.txt in the data folder once that's
@@ -132,6 +134,18 @@ function Stop-HWBlackbox {
   Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($Dest + '\', [StringComparison]::OrdinalIgnoreCase) } |
     ForEach-Object { Say "  ending pid $($_.ProcessId) ($($_.CommandLine))"; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+# The session agent's task run now, in this window's session (as the user signed in there). $null once started, else
+# why not.
+function Start-Agent {
+  try {
+    $ts = New-Object -ComObject Schedule.Service
+    $ts.Connect()
+    $session = (Get-Process -Id $PID).SessionId
+    $null = $ts.GetFolder('\').GetTask($TaskName).RunEx($null, 4, $session, '')
+    Say "started the agent in session $session"
+    return $null
+  } catch { return $_.Exception.Message }
 }
 
 # The data folder. The service writes there as SYSTEM, so nobody else may own it or the folders in it, and none of them
@@ -305,29 +319,47 @@ function Copy-Staged([string]$From, [string]$To, $Manifest) {
   Get-ChildItem -LiteralPath $To -Recurse -File | Unblock-File
   return ($want.Count - 2)
 }
+# A folder renamed, waiting up to $Seconds while Windows refuses: it won't rename a folder while any program has a file
+# in it open, and an antivirus scans the files just copied for a while (the update of a laptop with ESET failed so on
+# 2026-11-23, two seconds after the copy was checked; the second try went in). $null once renamed, else why not.
+function Rename-Patiently([string]$Path, [string]$Name, [int]$Seconds) {
+  $until = (Get-Date).AddSeconds($Seconds)
+  $said = $false
+  while ($true) {
+    try { Rename-Item -LiteralPath $Path -NewName $Name -ErrorAction Stop; return $null }
+    catch { $why = $_.Exception.Message }
+    if ((Get-Date) -ge $until) { return $why }
+    if (-not $said) { Say "  (a program has a file in $Path open, likely an antivirus checking it: waiting up to $Seconds s)"; $said = $true }
+    Start-Sleep -Seconds 2
+  }
+}
 # The checked copy in place of the installed program: the installed one moved aside, the new one renamed in, the old
-# one removed. If the installed folder can't be moved (a window open in it), the new files go over it instead and are
-# checked again there. $true, or $false (having said why) with the installed program as it was.
+# one removed. If the installed folder can't be moved (a window open in it), or the new one can't be renamed in a
+# minute, the new files go over the installed ones instead and are checked again there. $true, or $false (having said
+# why) with the installed program as it was.
 function Swap-Program([string]$New, [string]$To, [string]$Aside, $Manifest) {
   if (Get-OwnAttributes $Aside) { & cmd.exe /c rmdir /s /q "$Aside" }
   $moved = $false
   if (Get-OwnAttributes $To) {
-    try { Rename-Item -LiteralPath $To -NewName (Split-Path $Aside -Leaf) -ErrorAction Stop; $moved = $true }
-    catch { Say "  ($To is in use, so the new files go over it: $($_.Exception.Message))" }
+    $why = Rename-Patiently $To (Split-Path $Aside -Leaf) $script:MoveWait
+    if ($why) { Say "  ($To is in use, so the new files go over it: $why)" } else { $moved = $true }
   }
   if ($moved -or -not (Get-OwnAttributes $To)) {
-    try { Rename-Item -LiteralPath $New -NewName (Split-Path $To -Leaf) -ErrorAction Stop }
-    catch {
-      Say "putting the new program in place failed: $($_.Exception.Message)"
-      if ($moved) { Rename-Item -LiteralPath $Aside -NewName (Split-Path $To -Leaf) }
-      return $false
+    $why = Rename-Patiently $New (Split-Path $To -Leaf) $script:RenameWait
+    if (-not $why) {
+      if ($moved) {
+        & cmd.exe /c rmdir /s /q "$Aside"
+        if (Get-OwnAttributes $Aside) { Warn "the old program is left in $Aside (a file in it was held open): delete it after a restart" }
+      }
+      Say "in place: $To"
+      return $true
     }
+    # (until 1.2.1 the install stopped here, the old program put back)
+    Say "  (the new folder can't be renamed, so its files are copied instead: $why)"
     if ($moved) {
-      & cmd.exe /c rmdir /s /q "$Aside"
-      if (Get-OwnAttributes $Aside) { Warn "the old program is left in $Aside (a file in it was held open): delete it after a restart" }
+      $back = Rename-Patiently $Aside (Split-Path $To -Leaf) $script:MoveWait
+      if ($back) { Warn "the old program is left in $Aside ($back): delete it after a restart" }
     }
-    Say "in place: $To"
-    return $true
   }
   & robocopy.exe $New $To /MIR /R:3 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null
   $rc = $LASTEXITCODE
@@ -444,8 +476,13 @@ Stop-HWBlackbox
 
 Say "== 4. Put it in $Dest"
 if (-not (Swap-Program $Stage $Dest $Old $manifest)) {
-  # (the old program, as it was: started again, so an update that couldn't go in leaves the PC watched)
-  if (Get-Service -Name $Service -ErrorAction SilentlyContinue) { try { Start-Service -Name $Service } catch { } }
+  # (the old program, as it was: started again, the service and this session's agent, so an update that couldn't go
+  # in leaves the PC watched. Until 1.2.1 the agent waited for the next sign-in.)
+  if (Get-Service -Name $Service -ErrorAction SilentlyContinue) {
+    try { Start-Service -Name $Service; Say 'started the installed HW Blackbox again' } catch { Say "  starting the service: $($_.Exception.Message)" }
+    $why = Start-Agent
+    if ($why) { Say "  starting the agent: $why (it starts at the next sign-in)" }
+  }
   exit 1
 }
 
@@ -541,12 +578,8 @@ try {
   Say "service: $((Get-Service -Name $Service).Status)"
 } catch { Fail "starting the service: $($_.Exception.Message)" }
 # the agent, in this session (later sign-ins start it themselves)
-try {
-  $ts = New-Object -ComObject Schedule.Service
-  $ts.Connect()
-  $null = $ts.GetFolder('\').GetTask($TaskName).RunEx($null, 4, (Get-Process -Id $PID).SessionId, '')
-  Say "started the agent in session $((Get-Process -Id $PID).SessionId)"
-} catch { Warn "starting the agent now: $($_.Exception.Message) (it starts at the next sign-in)" }
+$why = Start-Agent
+if ($why) { Warn "starting the agent now: $why (it starts at the next sign-in)" }
 
 Say '== 10. Check'
 $status = Join-Path $Data 'state\status.json'

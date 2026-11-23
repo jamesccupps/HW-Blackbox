@@ -171,7 +171,9 @@ the same publisher, and keeps it locked from that check until the install ends):
   else in the release folder is left out. A signed release's files must also match its catalog, `HWBlackbox.cat`,
   signed by the same publisher as the script. If a file doesn't match, it stops there, with nothing installed
   changed.
-  Then it stops the running HW Blackbox and puts the new one in `C:\Program Files\HWBlackbox`.
+  Then it stops the running HW Blackbox and puts the new one in `C:\Program Files\HWBlackbox`. (Windows can't rename a
+  folder while an antivirus is still scanning a file in it: the installer waits up to a minute, then copies the files
+  over the installed ones and checks them there.)
 - It sets up the data folder.
 - It registers and starts the service and the agent's task, and adds **HW Blackbox** to the Start menu and to
   **Settings → Apps → Installed apps**, and its name to Windows' notifications.
