@@ -1,6 +1,7 @@
 r"""The status, sent to Home Assistant as one sensor entity (POST /api/states/<entity>): an add-on, off unless it's set
 up. `python -m hwblackbox homeassistant` sets it up (as admin: the page's Settings tab starts it), asking for the
-address and a token, trying them, and keeping the token in secrets\home_assistant.env (SYSTEM and admins only)."""
+address and a token, trying them, and keeping the token in secrets\home_assistant.env (SYSTEM and admins only).
+From 1.3.0 a UPS's readings go with it, as sensors of their own (status.ha_ups_states)."""
 import json
 import os
 import re
@@ -159,9 +160,10 @@ class HaReporter:
         self.beat = None
         threading.Thread(target=self._run, name="home-assistant", daemon=True).start()
 
-    def submit(self, settings, payload):
+    def submit(self, settings, payload, more=()):
+        """The status (to settings' entity), and more [(entity, state)] after it (the UPS's sensors)."""
         with self.lock:
-            self.job = (dict(settings), payload)
+            self.job = (dict(settings), payload, list(more or ()))
         self.wake.set()
 
     def _run(self):
@@ -171,7 +173,15 @@ class HaReporter:
             with self.lock:
                 job, self.job = self.job, None
             if job:
-                self.result = self._post(*job)
+                settings, payload, more = job
+                result = self._post(settings, payload)
+                if result["ok"]:
+                    for entity, state in more:
+                        r = self._post(dict(settings, entity=entity), state)
+                        if not r["ok"]:                  # (the status went: what didn't is said beside it)
+                            result = dict(result, more_error="%s: %s" % (entity, r["error"]))
+                            break
+                self.result = result
 
     @staticmethod
     def _post(settings, payload):

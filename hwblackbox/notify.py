@@ -14,6 +14,8 @@ N minutes) changed before they'd lasted a minute, and were never announced.
 
 From 1.2.0 the agent also tells the user once when a new version of HW Blackbox is out (the daily update check,
 which the agent now runs whether or not the page is open; updates.check: false in config.json turns both off).
+From 1.3.0, a UPS's switch to battery, the wall power coming back, and its battery running low (ups.py's notice): one
+of those every minute at most, not every 10 (a short outage is a switch and a return a few seconds apart).
 
 A notification is Windows' own (a toast, in the notification center too), shown by Windows PowerShell for the app
 "HW Blackbox" (the installer registers that name, HKLM\SOFTWARE\Classes\AppUserModelId\HWBlackbox). Clicking it
@@ -36,9 +38,11 @@ KINDS = collections.OrderedDict([
     ("crash", "An app you watch crashed or closed unexpectedly (Explorer, and those in config.json)"),
     ("hardware", "The hardware reported an error (the CPU, memory, PCIe) or a drive did"),
     ("problem", "Something stopped working: HW Blackbox's own parts, a server's port, the Windows drive filling up"),
+    ("ups", "The UPS switched to battery, the wall power came back, or the UPS's battery is low"),
     ("update", "A new version of HW Blackbox is out (once for each version)"),
 ])
 EVERY_KIND = 600                 # seconds between two of the same kind
+EVERY = {"ups": 60}              # ... or this, for these kinds
 PER_HOUR = 6
 PROBLEM_AFTER = 60               # seconds a problem must last before it's announced
 CREATE_NO_WINDOW = 0x08000000
@@ -129,8 +133,10 @@ def facts(status):
     """What the status says happened last, of each kind: {kind: value} (a value changes when there's something new)."""
     a = (status or {}).get("attributes") or {}
     lds = (status or {}).get("last_dirty_shutdown") or {}
+    notice = ((status or {}).get("ups") or {}).get("notice") or {}
     return {"power_off": lds.get("incident"), "crash": a.get("last_incident"),
-            "hardware": a.get("last_hardware_error"), "drive": a.get("last_drive_error")}
+            "hardware": a.get("last_hardware_error"), "drive": a.get("last_drive_error"),
+            "ups": "%s %s" % (notice.get("at"), notice.get("n")) if notice.get("title") else None}
 
 
 class Notifier:
@@ -190,6 +196,9 @@ class Notifier:
                     title = "A fatal hardware error"
                 shown += self.announce("hardware", on, title, what[:1].upper() + what[1:] if what else new[key],
                                        "diagnose")
+        if new["ups"] and new["ups"] != self.seen.get("ups"):
+            n = ((status or {}).get("ups") or {}).get("notice") or {}
+            shown += self.announce("ups", on, n.get("title") or "The UPS", n.get("body") or "", "overview")
         # (what was told before 1.2.0 was kept by the whole text: known by its key now, so a problem with fixed words
         # that was announced isn't announced again)
         told = {problem_key(p) for p in self.seen.get("problems") or []}
@@ -211,7 +220,8 @@ class Notifier:
         now = self.clock()
         while self.sent and now - self.sent[0] > 3600:
             self.sent.popleft()
-        if not on.get(kind) or len(self.sent) >= PER_HOUR or now - self.last_of.get(kind, -1e9) < EVERY_KIND:
+        if not on.get(kind) or len(self.sent) >= PER_HOUR or \
+                now - self.last_of.get(kind, -1e9) < EVERY.get(kind, EVERY_KIND):
             return []
         self.sent.append(now)
         self.last_of[kind] = now

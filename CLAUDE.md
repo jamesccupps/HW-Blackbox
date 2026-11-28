@@ -121,3 +121,9 @@ driver, and updates itself from its page (decided 2026-11-11). winget would fit 
 - Never trust the clock to delete: `util.prune` deletes nothing while the date has jumped ahead of the newest day
   file (`util.clock_jumped`), and the power-off report takes the newest rows when the clock reads earlier than they
   do (`poweroff.clock_set_back`).
+- A UPS is only read (`ups.py`, from 1.3.0): input reports as the UPS sends them and `HidD_GetFeature`, never
+  `HidD_SetFeature` or an output report. A self-test, a shutdown delay or the beeper set from here would be the service
+  changing a device as SYSTEM; the page can't ask for it either. Only a UPS's collection is opened to be read (the
+  others' kinds are looked at on a handle that can't read them). Its HID usages are the USB power-device class's,
+  not a maker's, so APC and Eaton read as CyberPower does; a maker's quirk is fixed in `interpret`, citing where it
+  comes from (Network UPS Tools' drivers).

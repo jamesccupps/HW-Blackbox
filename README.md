@@ -107,15 +107,25 @@ checks every file against. More options are under [Install, in detail](#install-
 - **Disk space.** Every fixed drive's free space, once a minute, to chart over days. The Windows drive is a problem
   when it gets low or fills up fast (an update unpacking, a download, a runaway log). It also notes a Windows update
   that's waiting for a restart.
+- **A UPS** (from 1.3.0). A UPS whose USB cable is plugged into the PC (CyberPower, APC, Eaton and most others: those
+  that speak USB's standard power-device language) is read through Windows' own functions, with no driver and none of
+  its maker's software. HW Blackbox only reads it: nothing is ever sent to the UPS. Every 5 s (every second while
+  anything's wrong) `ups_YYYYMMDD.csv` gets the wall voltage it takes in, the voltage it puts out, the load (% and W),
+  and the battery's charge, runtime and voltage. Its switches to battery and back are recorded the moment the UPS
+  reports them, with the seconds before; so are a low battery, an overload, the UPS raising or lowering a sagging or
+  high wall voltage (AVR), and its self-tests. Each power-off report says what the UPS said up to the cut, and what its
+  battery reads after the boot: drained and charging means it ran on battery; full and resting means it didn't, and
+  the power was lost inside the PC.
 
 **Notifications:** each signed-in user gets Windows notifications for what's new: a power-off, an app's crash
-report, a hardware or drive error, a problem that lasts a minute, and (from 1.2.0) a new version of HW Blackbox. A
+report, a hardware or drive error, a problem that lasts a minute, (from 1.2.0) a new version of HW Blackbox, and
+(from 1.3.0) the UPS switching to battery, the wall power coming back, and the UPS's battery running low. A
 problem whose numbers change as it goes on ("the sensors aren't logging, last sample 3 min ago", the drive filling up)
 is the same problem the whole time. Each kind can be turned off on the page's Settings tab. They're rationed (one of
-a kind every 10 minutes, six an hour), and nothing from before the install is announced.
+a kind every 10 minutes, the UPS's every minute; six an hour), and nothing from before the install is announced.
 
-**Home Assistant** is an optional add-on: a status every minute, so your automations can alert you (see
-[Home Assistant](#home-assistant)).
+**Home Assistant** is an optional add-on: a status every minute, so your automations can alert you, and a UPS's
+readings as sensors of their own (see [Home Assistant](#home-assistant)).
 
 ## How it's built
 
@@ -279,7 +289,9 @@ the wrong kind (a word where a number goes) keeps its default, and the Overview 
     "down_after_min": 5
   },
   "home_assistant": {"enabled": false, "env_file": "C:\\ProgramData\\HWBlackbox\\secrets\\home_assistant.env",
-                     "entity": "sensor.my_pc_hw_blackbox", "name": "MY-PC HW Blackbox"},
+                     "entity": "sensor.my_pc_hw_blackbox", "name": "MY-PC HW Blackbox",
+                     "ups_entities": "sensor.my_pc_ups"},
+  "ups": {"enabled": true, "keep_days": 183, "home_assistant": true},
   "dashboard": {"enabled": true, "port": 9070,
                 "milestones": [{"at": "2026-10-08T19:03:00", "text": "BIOS setting changed"}]},
   "disk_warn_gb": 10,
@@ -287,6 +299,10 @@ the wrong kind (a word where a number goes) keeps its default, and the Overview 
   "updates": {"check": true}
 }
 ```
+
+**`ups`**: a UPS on USB is looked for and read when `enabled` (a PC without one: a look at the USB devices' kinds
+every minute, nothing opened). `home_assistant: false` keeps its readings off Home Assistant. `python -m hwblackbox ups`
+prints one look at it.
 
 **`updates.check`**: the session agent asks GitHub once a day for a newer release, and a notification says when
 there is one (`false`: never; **check now** on the Service card still asks when clicked).
@@ -332,7 +348,17 @@ Every minute the entity gets state `ok` or `problem`, with these attributes:
 - `last_incident`, `last_shutdown`, `last_power_loss`, `last_power_loss_died_at`;
 - `last_hardware_error`, `last_drive_error`, `drives` (from 1.1.0);
 - `windows_update`: "waiting for a restart since ..." or "no restart waiting";
-- `disk_free_gb`, `logs_gb`, `boot`, `version`.
+- `disk_free_gb`, `logs_gb`, `boot`, `version`;
+- with a UPS on USB (from 1.3.0): `ups` ("on wall power", "on battery" or "not answering") and `ups_last_event`.
+
+With a UPS, its readings also go as sensors of their own, every minute and at once when it switches to battery or
+back, with units, so Home Assistant charts them and keeps their long-term statistics (an energy dashboard or a
+power-quality template can use the wall voltage and the load):
+`sensor.<pc>_ups_input_voltage` (the wall, V), `_output_voltage` (V), `_load` (W), `_load_percent` (% of what it can
+carry), `_battery` (%), `_runtime` (min), `_battery_voltage` (V), and `_status` (its state in words, with the model,
+the last change, the self-test and the transfer voltages as attributes). A UPS that stops answering reads
+`unavailable`. `home_assistant.ups_entities` sets the names' start (default `sensor.<pc>_ups`); `ups.home_assistant:
+false` keeps them to the page.
 
 It only reports changes that matter, so the history stays small. Every report still updates `last_reported`, which a
 "gone quiet" alert can use:
@@ -362,6 +388,7 @@ triggers:
 | `logs\programs_YYYYMMDD.csv` | every minute: each busy or big program's CPU time, memory, graphics memory and GPU share, a row per program (kept 183 days, about 2 MB a day); for a program of 1 GB or more, its biggest process and that process's command line (from 1.1.4). 1.0.7 wrote `cpu_YYYYMMDD.csv` (the CPU alone); it's still read |
 | `logs\disks_YYYYMMDD.csv` | every minute: each fixed drive's free and total GB, a row per drive (kept 183 days, about 100 KB a day for two drives) |
 | `logs\drives_YYYYMMDD.csv` | every hour: each drive's health, temperature, wear and error counts (kept 183 days) |
+| `logs\ups_YYYYMMDD.csv` | a UPS on USB (from 1.3.0): every 5 s, every second while it's on battery or anything's wrong: on battery, the wall voltage in, the voltage out, the load (% and W), the battery's charge, runtime and voltage, its flags (kept 183 days, about 1 MB a day) |
 | `logs\*.csv.gz` | the day logs above once they're two days old, packed to about a tenth of the size (from 1.1.0); read as before |
 | `logs\events_YYYYMMDD.jsonl` | the service's records, one JSON object a line (kept 183 days; from 1.2.0 packed into `.jsonl.gz` once they're 35 days old, older than the page reads) |
 | `state\status.json` | the status, every 30 s |
@@ -404,8 +431,8 @@ an hour either side of a moment).
 
 ## Privacy and security
 
-- **Nothing about the PC leaves it** unless you turn Home Assistant on, and then only the status above goes to your
-  own Home Assistant.
+- **Nothing about the PC leaves it** unless you turn Home Assistant on, and then only the status above (and a UPS's
+  readings) goes to your own Home Assistant.
 - **The update check** asks GitHub's API for the latest release once a day, from the session agent. GitHub sees the
   request, from your address, with HW Blackbox's version in it; nothing else is sent. Turn it
   off with `updates.check: false`. An update is never installed by itself: see [Updates](#updates).

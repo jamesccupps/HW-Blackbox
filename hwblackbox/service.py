@@ -4,7 +4,8 @@ Threads: "sensors" (every 5 s), "rails" (4 a second; once a second without a boa
 sensors, once a second) log the sensors;
 "watcher" ticks every second (the watched apps' exits every second, the process list every 2 s, Windows' records and
 the ports every 15 s, the session agents and the status every 30 s, the drives' free space, each program's use and
-Home Assistant every minute); "gpu-counters" reads Windows' GPU counters once a minute; "supervisor" checks every 5 s that the sensors, the rails and the watcher are moving,
+Home Assistant every minute); "gpu-counters" reads Windows' GPU counters once a minute; "ups" and "ups-listen" read a
+UPS on USB, if there is one (ups.py: a switch to battery refreshes the status at once); "supervisor" checks every 5 s that the sensors, the rails and the watcher are moving,
 and only then pushes back the dead man's switch (deadman.py): a part that stops moving gets the process ended within
 3 minutes, and the service manager starts it again.
 
@@ -29,12 +30,13 @@ from .homeassistant import HaReporter
 from .journal import Journal
 from .ports import PortWatch
 from .sensors import Sensors
+from .ups import UpsWatch
 from .util import is_link, now_iso, pack_logs
 from .watcher import Watcher
 
 # the day logs packed into .csv.gz once they're two days old; the records (events_*.jsonl) from 1.2.0 too, once they're
 # older than anything reads them for (the page's Events tab goes back 31 days at most)
-PACKED = ("flight_", "rails_", "programs_", "cpu_", "disks_", "drives_")
+PACKED = ("flight_", "rails_", "programs_", "cpu_", "disks_", "drives_", "ups_")
 RECORDS_PACKED_AFTER = 35               # days
 CRASH_LOG_MAX = 1 << 20                 # crash.log past this is cut to its last CRASH_LOG_KEEP at the start
 CRASH_LOG_KEEP = 256 << 10
@@ -78,6 +80,7 @@ class Service:
         self.watcher = Watcher(self.jrnl, self.cfg, self.ports, self.agents, test)
         self.disks = DiskWatch(self.jrnl, self.cfg["sensors"]["keep_days"])
         self.drives = DriveWatch(self.jrnl, self.cfg["sensors"]["keep_days"])
+        self.ups = UpsWatch(self.jrnl, self.cfg["ups"]["keep_days"]) if self.cfg["ups"]["enabled"] else None
         self.lock = threading.Lock()         # the watcher's state: its thread, and the service manager's calls
         self.deadman = None
         self.host = None
@@ -108,6 +111,8 @@ class Service:
         self.watcher.programs.start_gpu(self.stop)        # (Windows' GPU counters, once a minute)
         if not self.test:
             self.drives.start(self.stop)                   # (the drives' health, once an hour)
+        if self.ups:
+            self.ups.start(self.stop)                      # (a UPS on USB: looked for, then read every few seconds)
         threading.Thread(target=self._pack_logs, name="logs-pack", daemon=True).start()
         threading.Thread(target=self._watch_loop, name="watcher", daemon=True).start()
         threading.Thread(target=self._supervise, name="supervisor", daemon=True).start()
@@ -210,6 +215,10 @@ class Service:
                     self.disks.sample()           # (once a minute, just before a status)
                 if tick % 30 == 7:
                     self.refresh_status(push=tick % 60 == 37 or tick == 7)
+                elif self.ups and self.ups.changed.is_set():
+                    # (the UPS switched to battery or back, or connected: the page, the notifications and Home
+                    # Assistant hear of it now, not at the next half minute)
+                    self.refresh_status(push=True)
             except Exception as e:
                 self.error("watcher", e)
             due += 1.0
@@ -246,6 +255,8 @@ class Service:
         return out
 
     def refresh_status(self, push):
+        if self.ups:
+            self.ups.changed.clear()             # (this status has whatever the UPS changed)
         new = config.load()
         for k in config.LIVE:
             if k in new:
@@ -259,7 +270,8 @@ class Service:
         self.last_status = (state, problems, attrs)
         status.write(self, state, problems, attrs)
         if push and self.ha_on() and self.poweroff_checked:
-            self.ha.submit(self.cfg["home_assistant"], status.ha_payload(self, state, problems, attrs))
+            self.ha.submit(self.cfg["home_assistant"], status.ha_payload(self, state, problems, attrs),
+                           status.ha_ups_states(self))
 
     def ha_on(self):
         return not self.test and bool((self.cfg.get("home_assistant") or {}).get("enabled"))

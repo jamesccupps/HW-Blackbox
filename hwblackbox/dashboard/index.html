@@ -759,6 +759,7 @@ TABS.overview = {every: 5000, async load() {
         // (one with no readings before it, as when it came before HW Blackbox was installed: when the PC came back)
         : po.length && isoT(po[po.length - 1].boot) ? `<div class="reading"><span class="l">Last</span><span class="r" title="No readings from before it: this is when the PC came back on">before ${fmtDateTime(isoT(po[po.length - 1].boot), true)}</span></div>` : "") +
       since + `</div>` +
+    upsCard(sv.ups) +
     `<div class="card"><h3>Disks<span class="right"><a href="#charts:168:${(o.disks || []).map(diskId).join(",")}">chart</a></span></h3>${disks}` +
       // the drives themselves (Windows' own health check, the temperature and wear: once an hour)
       drives.map(d => `<div class="reading"><span class="l" title="${esc((d.bus || "") + " " + (d.media || "") + ", " + d.size_gb + " GB")}">Disk ${esc(d.disk)} · ${esc(d.model)}</span>` +
@@ -774,6 +775,26 @@ TABS.overview = {every: 5000, async load() {
       note("Last app incident", attrs.last_incident) +
     `</div>`;
 }};
+// A UPS on USB (1.3.0): what it says now, from the service's status ("" without one)
+function upsCard(u) {
+  if (!u) return "";
+  const R = (l, v, cls = "") => v == null || v === "" ? "" : `<div class="reading"><span class="l">${esc(l)}</span><span class="r ${cls}" style="font-size:13px">${v}</span></div>`;
+  const state = !u.answering ? ["warn-t", "not answering over USB"]
+    : u.on_battery ? ["bad-t", "on battery" + (u.on_battery_since ? " since " + fmtTime(isoT(u.on_battery_since)) : "")]
+    : ["good-t", "on wall power"];
+  const warn = (u.flags || []).filter(f => !["charging", "fully charged", "boost", "buck"].includes(f));
+  const avr = (u.flags || []).filter(f => f === "boost" || f === "buck");
+  return `<div class="card"><h3>UPS<span class="right"><a href="#charts:24:ups:input_v,ups:output_v,ups:load_w">chart</a></span></h3>` +
+    R("Model", esc([u.maker, u.model].filter(Boolean).join(" "))) +
+    R("Power", esc(state[1]) + (avr.length ? ` <span class="dim" title="The UPS is correcting the wall voltage (AVR)">(${esc(avr[0] === "boost" ? "raising a low voltage" : "lowering a high voltage")})</span>` : ""), state[0]) +
+    (u.answering ?
+      R("Wall voltage in · out", u.input_v != null ? `${u.input_v} V · ${u.output_v != null ? u.output_v + " V" : "–"}` : null) +
+      R("Load", u.load_pct != null ? `${u.load_pct} %${u.load_w != null ? " · " + u.load_w + " W" : ""}${u.nominal_w ? " of " + u.nominal_w + " W" : ""}` : null) +
+      R("Battery", u.charge_pct != null ? `${u.charge_pct} %${u.runtime_min != null ? " · about " + Math.round(u.runtime_min) + " min" : ""}${u.battery_v != null ? " · " + u.battery_v + " V" : ""}` : null) +
+      R("Last self-test", u.test ? esc(u.test === "none run" ? "none since it was plugged in" : u.test) : null, u.test === "error" ? "bad-t" : u.test === "warning" ? "warn-t" : "") +
+      (warn.length ? R("Warnings", esc(warn.join(", ")), "bad-t") : "") : "") +
+    (u.last_event ? R("Last change", esc(u.last_event)) : "") + `</div>`;
+}
 // Updates: the agent asks GitHub for the latest release once a day (and on "check now"); a newer one shows at the top.
 // Update starts the installed updater, for which Windows asks an admin: it downloads the release, checks its SHA-256,
 // and runs its installer in a window of its own. When the new version answers, the strip above offers a reload.
@@ -1165,7 +1186,7 @@ TABS.power = {every: 5000, async load() {
       ["v12_v", "v5_v", "v33_v", "vcore_v"].map(k => `<td class="num">${r[k] != null ? r[k].toFixed(3) : "–"}</td>`).join("") +
       `<td class="num">${r.cpu_power_w != null ? r.cpu_power_w.toFixed(1) + " W" : "–"}</td><td class="num">${r.cpu_temp_c != null ? r.cpu_temp_c.toFixed(1) + " °C" : "–"}</td>` +
       `<td><a href="#incidents" data-open="power|${esc(p.report)}">${esc(p.report)}</a></td></tr>`);
-    if (p.why || p.battery) rows.push(`<tr><td colspan="10" class="muted" style="white-space:normal;padding-top:0">↳ ${esc([p.why ? p.why[0].toUpperCase() + p.why.slice(1) : "Windows recorded no reason", p.battery ? "battery " + p.battery : ""].filter(Boolean).join(" · "))}</td></tr>`);
+    if (p.why || p.battery || p.ups) rows.push(`<tr><td colspan="10" class="muted" style="white-space:normal;padding-top:0">↳ ${esc([p.why ? p.why[0].toUpperCase() + p.why.slice(1) : "Windows recorded no reason", p.battery ? "battery " + p.battery : "", p.ups ? "UPS: " + p.ups : ""].filter(Boolean).join(" · "))}</td></tr>`);
   }
   while (mi < marks.length) rows.push(markRow(marks[mi++]));     // (the changes older than every power-off)
   if (!po.length) rows.unshift(`<tr><td colspan="10" class="dim" style="white-space:normal">None caught. When the PC loses power or switches off without shutting down, a row appears here with the readings just before, and a report.</td></tr>`);

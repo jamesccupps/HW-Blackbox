@@ -425,6 +425,14 @@ def check(boot=None, now=None):
         battery = battery_before(flight)
         if battery:
             f.write("Battery:      %s  (the last sample before the gap)\n" % battery)
+        # a UPS on USB (from 1.3.0): what it said up to the gap, and its battery after the boot
+        try:
+            from . import ups
+            ups_line, ups_section = ups.report(before, last, b)
+        except Exception as e:
+            ups_line, ups_section = "", "UPS: its readings couldn't be put in (%s: %s)\n" % (type(e).__name__, e)
+        if ups_line:
+            f.write("UPS:          %s\n" % ups_line)
         if hw:
             fatal = sum(1 for r in hw if r["fatal"])
             f.write("Hardware:     %d hardware error record%s around it%s  (Windows' WHEA records, below)\n" % (
@@ -444,6 +452,8 @@ def check(boot=None, now=None):
         if rails:
             f.write("\nSUB-SECOND RAIL TRACE BEFORE THE GAP (last %d rows):\n" % len(rails))
             f.write("\n".join(r for _, r in rails) + "\n")
+        if ups_section:
+            f.write("\n" + ups_section)
         f.flush()
         os.fsync(f.fileno())
     try:

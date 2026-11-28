@@ -14,6 +14,7 @@ r"""python -m hwblackbox <command>
              --sha256 H: a zip on this PC instead
   homeassistant  set up the Home Assistant add-on (as admin: the page's Settings tab starts it): its address, a
              token (tried first), the sensor's name. --off: turn it off
+  ups        one look at a UPS on USB, printed (read only: nothing is sent to it)
 
   --data-dir DIR   another data folder (default %ProgramData%\HWBlackbox)
   --test           a second instance next to the real one: its own lock, never sends to Home Assistant, never
@@ -207,11 +208,30 @@ def cmd_status(args):
     return 0
 
 
+def cmd_ups(args):
+    """One look at a UPS on USB: what it says now (read only: nothing is sent to it)."""
+    from . import ups
+    info, r = ups.read_once()
+    if not info:
+        print("No UPS on USB: plug its USB cable into this PC (a UPS that speaks USB's HID power-device class).")
+        return 1
+    print("%s %s (serial %s)" % (info.get("maker") or "", info.get("model") or "a UPS", info.get("serial") or "?"))
+    if r is None:
+        print("It didn't answer.")
+        return 1
+    print("  " + ups.describe_state(r))
+    for k in sorted(r):
+        if k != "flags":
+            print("  %-18s %s" % (k, r[k]))
+    print("  %-18s %s" % ("flags", ", ".join(ups.flag_words(r)) or "none"))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="hwblackbox", description="%s %s" % (NAME, VERSION),
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("command", choices=["service", "console", "agent", "open", "serve", "once", "status", "init",
-                                        "set", "update", "homeassistant"])
+                                        "set", "update", "homeassistant", "ups"])
     ap.add_argument("--off", action="store_true", help="(homeassistant) turn it off")
     ap.add_argument("--port", type=int, help="(serve) the port, instead of config.json's")
     ap.add_argument("items", nargs="*", help="(set) KEY=VALUE settings, KEY dotted: dashboard.port=9070")
@@ -253,6 +273,8 @@ def main(argv=None):
         return cmd_init(args)
     if args.command == "set":
         return cmd_set(args)
+    if args.command == "ups":
+        return cmd_ups(args)
     def wait():
         if sys.stdin and sys.stdin.isatty():
             try:

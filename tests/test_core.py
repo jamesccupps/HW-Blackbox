@@ -1881,7 +1881,7 @@ class NewIn110Test(TempData):
         n2 = notify.Notifier(folder, 9070, send=lambda *a: sent.append(a), clock=lambda: now[0])
         self.assertEqual(n2.check(st), [])
         self.assertEqual(notify.user_settings(folder), {"power_off": True, "crash": True, "hardware": False,
-                                                         "problem": True, "update": True})
+                                                         "problem": True, "ups": True, "update": True})
         with self.assertRaises(ValueError):
             notify.save_setting(folder, "anything", True)
         with self.assertRaises(ValueError):
@@ -2775,6 +2775,414 @@ class NewIn120Test(TempData):
         self.assertIn("/api/events?start=", page)
         self.assertIn("/api/programs_at?t=", page)
         self.assertIn("/api/incident.zip?name=", page)
+
+
+class FakeUps:
+    """A UPS's reports for ups.UpsWatch without USB: its fields as ups.Field, their values (already in their units,
+    as Device.parse gives them) set by the test; gone: it stops answering."""
+
+    def __init__(self):
+        from hwblackbox import ups
+        F, V, W = ups.Field, 0x00F0D121, 0x0000D121
+        self.fields = [F(11, 0x85, 0xD0, "ACPresent", "summary", 1, button=True),
+                       F(11, 0x85, 0x45, "Discharging", "summary", 1, button=True),
+                       F(11, 0x85, 0x44, "Charging", "summary", 1, button=True),
+                       F(11, 0x85, 0x46, "FullyCharged", "summary", 1, button=True),
+                       F(11, 0x85, 0x42, "BelowRemainingCapacityLimit", "summary", 1, button=True),
+                       F(8, 0x85, 0x66, "RemainingCapacity", "summary", 1, 8),
+                       F(8, 0x85, 0x68, "RunTimeToEmpty", "summary", 1, 16, units=0x1001),
+                       F(10, 0x84, 0x30, "Voltage", "summary", 1, 16, units=V, exp=6),
+                       F(15, 0x84, 0x30, "Voltage", "input", 2, 16, units=V, exp=7),
+                       F(18, 0x84, 0x30, "Voltage", "output", 3, 16, units=V, exp=7),
+                       F(19, 0x84, 0x35, "PercentLoad", "output", 3, 8),
+                       F(25, 0x84, 0x34, "ActivePower", "output", 3, 16, units=W, exp=7),
+                       F(23, 0x84, 0x6E, "Boost", "output", 3, button=True),
+                       F(23, 0x84, 0x65, "Overload", "output", 3, button=True),
+                       F(20, 0x84, 0x58, "Test", "output", 3, 8),
+                       F(24, 0x84, 0x44, "ConfigActivePower", "output", 3, 16, units=W, exp=7)]
+        self.v = {"ACPresent": True, "Discharging": False, "Charging": False, "FullyCharged": True,
+                  "BelowRemainingCapacityLimit": False, "RemainingCapacity": 100, "RunTimeToEmpty": 1800,
+                  ("summary", "Voltage"): 26.4, ("input", "Voltage"): 120.0, ("output", "Voltage"): 120.0,
+                  "PercentLoad": 20, "ActivePower": 200, "Boost": False, "Overload": False, "Test": 6,
+                  "ConfigActivePower": 1000}
+        self.info = {"maker": "Example", "model": "Model 1500", "serial": "X1"}
+        self.path = None                       # (no listener thread)
+        self.gone = False
+        self.asked = []
+
+    def report_ids(self, rtype, names=None):
+        return sorted({f.rid for f in self.fields if names is None or f.name in names})
+
+    def read(self, rids):
+        from hwblackbox import ups
+        if self.gone:
+            raise ups.Gone("the UPS stopped answering (1167)")
+        self.asked.append(list(rids))
+        return [(f, self.v[(f.place, f.name)] if (f.place, f.name) in self.v else self.v[f.name])
+                for f in self.fields if f.rid in rids]
+
+    def close(self):
+        pass
+
+
+class NewIn130Test(TempData):
+    """1.3.0: a UPS on USB, read (never written) and in the logs, records, reports, page, notifications and Home
+    Assistant; and the installer's wait for an antivirus."""
+
+    def watch(self):
+        import threading
+        from hwblackbox import ups
+        dev, rec, now = FakeUps(), Recorder(), [1764340000.0]
+        w = ups.UpsWatch(rec, 30, finder=lambda: dev, clock=lambda: now[0])
+        self.addCleanup(w.logger.close)
+        w._connect(threading.Event())
+        return w, dev, rec, now
+
+    def test_units_and_meanings(self):
+        from hwblackbox import ups
+        V, W = 0x00F0D121, 0x0000D121
+        self.assertAlmostEqual(ups.scale(119, V, 7), 119.0)           # (volts in the class's cgs units)
+        self.assertAlmostEqual(ups.scale(260, V, 6), 26.0)            # (a tenth of a volt)
+        self.assertAlmostEqual(ups.scale(209, W, 7), 209.0)
+        self.assertAlmostEqual(ups.scale(2275, 0x1001, 0), 2275.0)    # (seconds)
+        self.assertAlmostEqual(ups.scale(1234, 0x1001, 0xE), 12.34)   # (an exponent of -2: the nibble 0xE)
+        self.assertAlmostEqual(ups.scale(300, 0x00010001, 0), 26.85)  # (kelvin, as °C)
+        dev = FakeUps()
+        r = ups.interpret(dev.read(dev.report_ids(2)))
+        self.assertEqual((r["input_v"], r["output_v"], r["battery_v"], r["load_pct"], r["load_w"], r["charge_pct"],
+                          r["runtime_min"], r["test"], r["nominal_w"], r["on_battery"]),
+                         (120.0, 120.0, 26.4, 20, 200, 100, 30.0, "none run", 1000, False))
+        self.assertEqual(ups.flag_words(r), ["fully charged"])
+        self.assertEqual(ups.flag_words({"flags": ["boost", "overload"]}), ["overload", "boost"])
+        dev.v.update(ACPresent=False)                                 # (no wall power: on battery, whatever else)
+        self.assertTrue(ups.interpret(dev.read([11]))["on_battery"])
+        dev.v.update(ACPresent=True, Discharging=True)
+        self.assertTrue(ups.interpret(dev.read([11]))["on_battery"])
+        self.assertNotIn("on_battery", ups.interpret(dev.read([15])))    # (a report without the status says nothing)
+        # some CyberPower UPSs give the battery's voltage half again too high (Network UPS Tools' cps-hid)
+        dev.v[("summary", "Voltage")] = 39.6
+        dev.fields.append(ups.Field(9, 0x84, 0x40, "ConfigVoltage", "summary", 1, 16, units=V, exp=6))
+        dev.v["ConfigVoltage"] = 24.0
+        self.assertEqual(ups.interpret(dev.read([10, 9]))["battery_v"], 26.4)
+        self.assertEqual(ups.describe_state(ups.interpret(dev.read(dev.report_ids(2)))),
+                         "on battery, 120 V in, 120 V out, 20 % load (200 W), battery 100 %, about 30 min")
+
+    def test_switches_flags_and_rows(self):
+        from hwblackbox import ups
+        from hwblackbox.sensors import CsvLogger
+        w, dev, rec, now = self.watch()
+        self.assertEqual(rec.recs[0]["event"], "connected")
+        self.assertEqual((rec.recs[0]["model"], rec.recs[0]["test"]), ("Model 1500", "none run"))
+        self.assertEqual(w.state_word(), "on wall power")
+        for _ in range(6):                                            # (15 s on wall power: a row every 5 s)
+            w.poll()
+            now[0] += ups.POLL_S
+        # (what the UPS sent by itself just now isn't asked for again)
+        w.pushed[11] = now[0]
+        w.poll()
+        self.assertNotIn(11, dev.asked[-1])
+        w.pushed.clear()
+        now[0] += ups.POLL_S
+        dev.v.update(ACPresent=False, Discharging=True, Charging=False, FullyCharged=False)
+        dev.v[("input", "Voltage")] = 0.0
+        w.poll()
+        on = rec.recs[-1]
+        self.assertEqual((on["event"], on["input_v_before"], on["input_v"]), ("on battery", 120.0, 0.0))
+        self.assertTrue(on["before"] and all(len(b) == 4 for b in on["before"]))
+        self.assertEqual(w.notice["title"], "The UPS is on battery")
+        self.assertIn("The wall power went at", w.notice["body"])
+        self.assertIn("Battery 100 %, about 30 min left", w.notice["body"])
+        self.assertEqual(w.state_word(), "on battery")
+        self.assertTrue(w.changed.is_set())
+        for _ in range(4):                                            # (on battery: a row every poll)
+            now[0] += ups.BUSY_POLL_S
+            w.poll()
+        dev.v.update(BelowRemainingCapacityLimit=True, RemainingCapacity=9, RunTimeToEmpty=120)
+        now[0] += ups.BUSY_POLL_S
+        w.poll()
+        self.assertEqual(rec.recs[-1]["event"], "low battery")
+        self.assertEqual(w.notice["title"], "The UPS's battery is low")
+        self.assertTrue(w.notice["body"].startswith("Battery 9 %, about 2 min left. Save your work"))
+        dev.v.update(ACPresent=True, Discharging=False, Charging=True, BelowRemainingCapacityLimit=False)
+        dev.v[("input", "Voltage")] = 118.0
+        now[0] += ups.BUSY_POLL_S
+        w.poll()
+        events = [r["event"] for r in rec.recs]
+        self.assertEqual(events[-2:], ["back on wall power", "low battery over"])
+        self.assertEqual(rec.recs[-2]["on_battery_s"], 6.0)
+        self.assertEqual(w.notice["title"], "The wall power is back")
+        self.assertIn("ran on battery for 6.0 s, down to 9 %", w.notice["body"])
+        # the AVR and the self-test: records; charging coming and going: none
+        dev.v.update(Boost=True, Charging=False)
+        now[0] += 1
+        w.poll()
+        dev.v.update(Boost=False, Charging=True, Test=1)
+        w.settings_at = 0.0
+        now[0] += 1
+        w.poll()
+        events = [r["event"] for r in rec.recs]
+        self.assertEqual(events[-3:], ["boost", "boost over", "self-test"])
+        self.assertEqual(rec.recs[-1]["result"], "passed")
+        self.assertNotIn("charging", events)
+        # the log: a row every 5 s on wall power, every poll on battery and for a minute after a change
+        rows = []
+        for name in sorted(os.listdir(paths.P.logs)):
+            if name.startswith("ups_"):
+                with open(os.path.join(paths.P.logs, name), encoding="utf-8") as f:
+                    rows += f.read().splitlines()
+        self.assertEqual(rows[0].split(","), ups.COLUMNS)
+        times = [parse_epoch(r.split(",")[0]) for r in rows[1:]]
+        # (polls every 2.5 s: rows at 0, 5, 10 and 15 s; at 17.5 s it switched, and every poll is a row from then)
+        self.assertEqual([round(b - a, 1) for a, b in zip(times, times[1:])][:4], [5.0, 5.0, 5.0, 2.5])
+        self.assertTrue(all(b - a <= 1.0 for a, b in zip(times[4:], times[5:])))
+        on_rows = [r for r in rows[1:] if r.split(",")[1] == "1"]
+        self.assertGreaterEqual(len(on_rows), 5)
+        self.assertEqual(CsvLogger.header_of(os.path.join(paths.P.logs, name)), ups.COLUMNS)
+
+    def test_a_ups_that_stops_answering(self):
+        from hwblackbox import ups
+        w, dev, rec, now = self.watch()
+        dev.gone = True
+        with self.assertRaises(ups.Gone):
+            w.poll()
+        w._lost("the UPS stopped answering (1167)")
+        w._lost("again")                                              # (recorded once)
+        self.assertEqual([r["event"] for r in rec.recs], ["connected", "not answering"])
+        self.assertEqual((w.state_word(), w.problems(), w.view()["answering"]), ("not answering", [], False))
+        now[0] += 30
+        dev.gone = False
+        import threading
+        w._connect(threading.Event())
+        self.assertEqual((rec.recs[-1]["event"], rec.recs[-1]["after_s"]), ("connected", 30.0))
+        self.assertEqual(w.state_word(), "on wall power")
+        # what needs a person
+        dev.v.update(Overload=True, Test=3)
+        w.settings_at = 0.0
+        w.poll()
+        self.assertEqual(w.problems(), ["The UPS is overloaded (20 % load): move something off its battery outlets",
+                                        "The UPS's last self-test failed: its battery needs replacing"])
+
+    def test_status_and_home_assistant(self):
+        from unittest import mock
+        from hwblackbox import homeassistant, status
+        w, dev, rec, now = self.watch()
+        w.poll()
+        svc = type("Svc", (), {})()
+        svc.cfg = config.defaults()
+        svc.cfg["home_assistant"]["ups_entities"] = "sensor.desk_pc_ups"
+        svc.ups = w
+        states = dict(status.ha_ups_states(svc))
+        self.assertEqual(sorted(states), ["sensor.desk_pc_ups_%s" % e for e in (
+            "battery", "battery_voltage", "input_voltage", "load", "load_percent", "output_voltage", "runtime",
+            "status")])
+        v = states["sensor.desk_pc_ups_input_voltage"]
+        self.assertEqual((v["state"], v["attributes"]["unit_of_measurement"], v["attributes"]["device_class"],
+                          v["attributes"]["state_class"]), (120.0, "V", "voltage", "measurement"))
+        self.assertEqual((states["sensor.desk_pc_ups_load"]["state"],
+                          states["sensor.desk_pc_ups_load"]["attributes"]["device_class"]), (200, "power"))
+        self.assertEqual(states["sensor.desk_pc_ups_status"]["state"], "on wall power")
+        self.assertEqual(states["sensor.desk_pc_ups_status"]["attributes"]["model"], "Example Model 1500")
+        w._lost("unplugged")                                          # (not answering: the numbers are unavailable)
+        states = dict(status.ha_ups_states(svc))
+        self.assertEqual(states["sensor.desk_pc_ups_input_voltage"]["state"], "unavailable")
+        self.assertEqual(states["sensor.desk_pc_ups_status"]["state"], "not answering")
+        svc.cfg["ups"]["home_assistant"] = False
+        self.assertEqual(status.ha_ups_states(svc), [])
+        svc.ups = None
+        svc.cfg["ups"]["home_assistant"] = True
+        self.assertEqual(status.ha_ups_states(svc), [])
+        self.assertIn("ups", status.HA_KEYS)
+        # the status first, then each of the UPS's sensors; the status's result is what the page shows
+        posted = []
+        with mock.patch.object(homeassistant.HaReporter, "_post", side_effect=lambda s, p: posted.append(
+                (s["entity"], p)) or {"ok": True, "at": "now", "error": None}):
+            ha = homeassistant.HaReporter()
+            ha.submit({"entity": "sensor.desk_pc", "env_file": "x"}, {"state": "ok"},
+                      [("sensor.desk_pc_ups_input_voltage", {"state": 120})])
+            for _ in range(50):
+                if ha.result.get("ok"):
+                    break
+                time.sleep(0.05)
+        self.assertEqual([e for e, _ in posted], ["sensor.desk_pc", "sensor.desk_pc_ups_input_voltage"])
+        # the settings: a name that isn't a sensor's is said, and the default kept
+        with open(paths.P.config, "w", encoding="utf-8") as f:
+            json.dump({"home_assistant": {"ups_entities": "light.desk"}}, f)
+        cfg = config.load()
+        self.assertTrue(cfg["home_assistant"]["ups_entities"].startswith("sensor."))
+        self.assertIn("home_assistant.ups_entities", cfg["error"])
+        self.assertEqual(config.defaults()["ups"], {"enabled": True, "keep_days": 183, "home_assistant": True})
+
+    def test_status_build_has_the_ups(self):
+        from hwblackbox import status
+        w, dev, rec, now = self.watch()
+        dev.v.update(Overload=True)
+        w.poll()
+
+        class Sens:
+            def status(self):
+                return {"last_sample_age_s": 2, "admin": True, "rails_ok": True, "cpu_temp_ok": True, "fast_hz": 4.0,
+                        "cpu_age_s": 0.5, "write_errors": {}, "fast_interval_s": 0.25}
+
+            def rails_on(self):
+                return True
+        svc = type("Svc", (), {})()
+        svc.cfg, svc.sensors, svc.want_sensors, svc.started, svc.test = config.defaults(), Sens(), True, 0, False
+        svc.watcher = type("W", (), {"events": None, "notes": {}, "logs_mb": 1})()
+        svc.agents = type("A", (), {"view": []})()
+        svc.agent_down = {}
+        svc.ports = type("P", (), {"listed": False, "error": None})()
+        svc.disks = type("D", (), {"free_gb": lambda self: None, "problems": lambda self, cfg: []})()
+        svc.drives = type("Dr", (), {"latest": None, "problems": lambda self: []})()
+        svc.thread_ages, svc.STUCK = lambda: {}, {}
+        svc.ups = w
+        state, problems, attrs = status.build(svc)
+        self.assertEqual(attrs["ups"], "on wall power")
+        self.assertIn("The UPS is overloaded (20 % load): move something off its battery outlets", problems)
+        self.assertTrue(attrs["ups_last_event"].endswith("overload"))
+
+    def test_notifications(self):
+        from hwblackbox import notify
+        folder = os.path.join(self.dir, "sessions", "n")
+        os.makedirs(folder)
+        now, sent = [1000.0], []
+        n = notify.Notifier(folder, 9070, send=lambda *a: sent.append(a), clock=lambda: now[0])
+        n.check({"problems": []})
+        self.assertIn("ups", notify.KINDS)
+
+        def st(i, title):
+            return {"problems": [], "ups": {"notice": {"n": i, "at": "2026-11-28T11:00:0%d-05:00" % i,
+                                                       "title": title, "body": "b%d" % i}}}
+        self.assertEqual(n.check(st(1, "The UPS is on battery")), ["The UPS is on battery"])
+        self.assertEqual(sent[-1][1], "b1")
+        now[0] += 30
+        self.assertEqual(n.check(st(1, "The UPS is on battery")), [])          # (the same: once)
+        now[0] += 31                                                            # (a minute apart, not 10)
+        self.assertEqual(n.check(st(2, "The wall power is back")), ["The wall power is back"])
+        notify.save_setting(folder, "ups", False)
+        now[0] += 120
+        self.assertEqual(n.check(st(3, "The UPS is on battery")), [])
+
+    def write_ups(self, rows, records=()):
+        from hwblackbox import ups
+        from hwblackbox.util import iso_at
+        day = time.strftime("%Y%m%d", time.localtime(rows[0][0]))
+        with open(os.path.join(paths.P.logs, "ups_%s.csv" % day), "w", encoding="utf-8") as f:
+            f.write(",".join(ups.COLUMNS) + "\n")
+            for t, on, vin in rows:
+                f.write("%s,%d,%s,%s,20,200,100,30.0,26.4,\n" % (iso_at(t, ms=True), on, vin, vin))
+        with open(os.path.join(paths.P.logs, "events_%s.jsonl" % day), "w", encoding="utf-8") as f:
+            for t, rec in records:
+                f.write(json.dumps(dict({"ts": iso_at(t, ms=True), "kind": "ups"}, **rec)) + "\n")
+
+    def test_the_power_off_reports_verdict(self):
+        from hwblackbox import ups
+        base = time.time() - 600
+        last = base + 60.2
+        self.write_ups([(base + i, 0, 120.0) for i in range(0, 60, 5)] + [(base + 59.5, 0, 119.0)])
+        full = lambda: ({"maker": "Example", "model": "M"}, {"charge_pct": 100, "on_battery": False,   # noqa: E731
+                                                              "flags": {"fully charged": True, "charging": False}})
+        line, section = ups.report(base + 70, last, base + 70, reader=full, waits=())
+        self.assertTrue(line.startswith("on wall power at its last reading"))
+        self.assertIn("(0.7 s before the gap): 119.0 V in, 119.0 V out, 20 % load", line)
+        self.assertIn("after the boot its battery read 100 %, fully charged: it didn't run on battery, so the power "
+                      "was lost inside the PC", line)
+        self.assertIn("UPS BEFORE THE GAP (Example M)", section)
+        self.assertIn("AFTER THE BOOT", section)
+        charging = lambda: (None, {"charge_pct": 98, "flags": {"charging": True}})              # noqa: E731
+        line, _ = ups.report(base + 70, last, base + 70, reader=charging, waits=())
+        self.assertIn("after the boot its battery read 98 %, charging: it most likely ran on battery", line)
+        none = lambda: (None, None)                                                             # noqa: E731
+        line, _ = ups.report(base + 70, last, base + 70, reader=none, waits=())
+        self.assertTrue(line.startswith("on wall power at its last reading") and "after the boot" not in line)
+        # it switched to battery before the gap
+        self.write_ups([(base + i, 0, 120.0) for i in range(0, 60, 5)] + [(base + 59.8, 1, 0.0)],
+                       [(base + 59.7, {"event": "on battery", "input_v_before": 96.0})])
+        line, _ = ups.report(base + 70, last, base + 70, reader=full, waits=())
+        self.assertRegex(line, r"^on battery from \d\d:\d\d:\d\d\.\d{3} \(0\.5 s before the gap; 96 V in just before\)"
+                               r": the wall power went and the UPS couldn't keep the PC on")
+        # no UPS log, or one from long before: nothing said
+        shutil.rmtree(paths.P.logs)
+        os.makedirs(paths.P.logs)
+        self.assertEqual(ups.report(base + 70, last, base + 70, reader=full, waits=()), ("", ""))
+        self.write_ups([(base - 7200, 0, 120.0)])
+        self.assertEqual(ups.report(base + 70, last, base + 70, reader=full, waits=()), ("", ""))
+
+    def test_the_page_and_diagnose(self):
+        from hwblackbox import diagnose
+        from hwblackbox.dashboard import server
+        self.assertIn("ups", server.EVENT_KINDS)
+        self.assertIn(("ups_", ".csv"), server.ZIP_LOGS)
+        line = lambda rec: server.describe(dict({"kind": "ups"}, **rec), 0)            # noqa: E731
+        d = line({"event": "on battery", "input_v_before": 96.0, "charge_pct": 99, "runtime_min": 31.5})
+        self.assertEqual((d["text"], d["level"], d["group"]),
+                         ("The UPS switched to battery: the wall power went (96 V in just before); battery 99 %, "
+                          "about 31 min", "bad", "power"))
+        self.assertEqual(line({"event": "back on wall power", "on_battery_s": 12.5})["text"],
+                         "The wall power is back: the UPS ran on battery for 12 s")
+        self.assertEqual(line({"event": "boost", "input_v": 101.0})["text"],
+                         "The UPS is raising the voltage (AVR boost): the wall power is low (101 V in)")
+        self.assertEqual(line({"event": "boost over"})["level"], "info")
+        self.assertEqual(line({"event": "self-test", "result": "error"})["level"], "bad")
+        self.assertIn("103 V or above 135 V", line({"event": "connected", "maker": "CPS", "model": "M",
+                                                    "nominal_va": 1500, "nominal_w": 1000,
+                                                    "transfer_v": [103, 135]})["text"])
+        # the charts read the UPS's log
+        base = time.time() - 300
+        self.write_ups([(base + i, 0, 118.0 + (i % 2)) for i in range(0, 120, 5)])
+        server._cache.clear()
+        cols = [c["id"] for c in server.api_flight_columns({})["cols"]]
+        self.assertIn("ups:input_v", cols)
+        h = server.api_history({"cols": "ups:input_v,ups:load_w", "hours": "1", "points": "60"})
+        self.assertEqual(h["cols"]["ups:input_v"]["unit"], "V")
+        vals = [v for v in h["series"]["ups:input_v"]["avg"] if v is not None]
+        self.assertTrue(vals and all(118 <= v <= 119 for v in vals))
+        # a power-off's UPS line, on the Power tab and in Diagnose
+        with open(os.path.join(paths.P.incidents, "incident_20261128_102814.txt"), "w", encoding="utf-8") as f:
+            f.write("HW Blackbox: power-off report\n\nBooted at:    2026-11-28 10:28:14-05:00, after a shutdown that "
+                    "wasn't clean\nWent down:    2026-11-28 10:28:03.050-05:00\nUPS:          on wall power at its last "
+                    "reading, 10:28:02.900 (0.2 s before the gap): 119 V in, 119 V out, 20 % load; after the boot its "
+                    "battery read 100 %, fully charged: it didn't run on battery, so the power was lost inside the PC "
+                    "(its power supply, or the board)\n")
+        p = server.power_offs()[0]
+        self.assertTrue(p["ups"].startswith("on wall power at its last reading"))
+        self.assertEqual(diagnose.ups_said(p["ups"]), ("wall", "the UPS on wall power throughout"))
+        self.assertEqual(diagnose.ups_said("on battery from 10:28:02.512 (0.5 s before the gap)")[0], "battery")
+        x = diagnose.Inputs({"now": parse_epoch("2026-11-29T10:00:00-05:00"), "power_offs": [p]})
+        f = diagnose.check_power_offs(x)
+        self.assertIn("the UPS on wall power throughout", f["seen"][0])
+        self.assertTrue(any("the wall and the UPS are cleared" in a for a in f["advice"]))
+        # Diagnose's UPS check
+        now = time.time()
+        st = {"ups": {"maker": "CPS", "model": "M", "answering": True, "on_battery": False, "input_v": 120.0,
+                      "output_v": 120.0, "load_pct": 20, "load_w": 200, "charge_pct": 100, "runtime_min": 30.0,
+                      "battery_v": 26.4, "battery_nominal_v": 24.0, "test": "none run", "flags": ["fully charged"],
+                      "transfer_low_v": 103, "transfer_high_v": 135}}
+        x = diagnose.Inputs({"now": now, "status": st, "records": []})
+        f = diagnose.check_ups(x)
+        self.assertEqual((f["level"], f["summary"]), ("ok", "On wall power; no switch to battery in the last 7 days"))
+        self.assertTrue(any("run the UPS's self-test" in a for a in f["advice"]))
+        recs = [{"kind": "ups", "event": "on battery", "t": now - 3600, "input_v_before": 97.0},
+                {"kind": "ups", "event": "back on wall power", "t": now - 3586, "on_battery_s": 14.0}]
+        f = diagnose.check_ups(diagnose.Inputs({"now": now, "status": st, "records": recs}))
+        self.assertEqual((f["level"], f["summary"]), ("info", "Switched to battery 1 time in the last 7 days "
+                                                               "(the longest 14 s)"))
+        st["ups"].update(on_battery=True, flags=["low battery"])
+        f = diagnose.check_ups(diagnose.Inputs({"now": now, "status": st, "records": recs}))
+        self.assertEqual(f["level"], "bad")
+        self.assertIsNone(diagnose.check_ups(diagnose.Inputs({"now": now, "status": {}, "records": []})))
+        with open(server.PAGE, encoding="utf-8") as fh:
+            page = fh.read()
+        self.assertIn("function upsCard(u)", page)
+        self.assertIn('"UPS: " + p.ups', page)
+
+    def test_the_installer_waits_for_an_antivirus(self):
+        # (tried for real on scratch folders with a file held open; here, that the script has it)
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "install.ps1"), encoding="ascii") as f:
+            text = f.read()
+        self.assertIn("function Rename-Patiently", text)
+        self.assertIn("$why = Rename-Patiently $New (Split-Path $To -Leaf) $script:RenameWait", text)
+        self.assertRegex(text, r"(?s)if \(-not \(Swap-Program .*?Start-Agent.*?exit 1")
 
 
 def parse_epoch(text):

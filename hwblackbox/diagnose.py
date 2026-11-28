@@ -265,15 +265,19 @@ def check_power_offs(x):
         last = max(rows)[0] if rows else None
         return finding("power", "Power-offs", "ok", "None in the last 30 days" + (
             " (the last: %s)" % when(last, x.now) if last else ""), "the last 30 days", link="#power")
-    seen, whys = [], set()
+    seen, whys, upses = [], set(), set()
     for t, p in sorted(month, key=lambda r: r[0]):
         r = p.get("last_rails") or {}
         why = p.get("why") or ""
         whys.add("crash" if why.startswith("Windows crashed") else "button" if "power button" in why else
                  "sleep" if "sleep" in why else "flat" if FLAT.match(p.get("battery") or "") else "none")
+        said, ups = ups_said(p.get("ups"))
+        if said:
+            upses.add(said)
         bits = [why or None,
                 "off for %s" % span(p["gap_s"]) if p.get("gap_s") else None,
                 "battery %s" % p["battery"] if p.get("battery") else None,
+                ups,
                 "+12 V %.3f" % r["v12_v"] if r.get("v12_v") else None,
                 "CPU %.0f W" % r["cpu_power_w"] if r.get("cpu_power_w") else None]
         seen.append("%s: %s" % (when(t, x.now), ", ".join(b for b in bits if b) or "no readings before it"))
@@ -298,6 +302,21 @@ def check_power_offs(x):
         advice += ["Windows recorded no reason, which on a laptop is a battery that ran out, a hard freeze, or a power "
                    "cut it couldn't ride out (a worn battery that can't hold the load). The report's last readings say "
                    "which: the battery's charge and whether it was plugged in, the CPU's power and temperature."]
+    elif "none" in whys and upses:
+        # (a UPS on USB said what it saw: 1.3.0)
+        if "battery" in upses:
+            advice += ["The UPS switched to battery (or its battery had run, by its charge after the boot) and the PC "
+                       "went off anyway: the wall power dipped and the UPS couldn't hold the PC up. Its battery is the "
+                       "first suspect: run the UPS's self-test with your work saved, and replace the battery if it "
+                       "fails or the PC goes off during it."]
+        if "wall" in upses:
+            advice += ["The UPS stayed on wall power, and its battery read full and resting after the boot: the wall "
+                       "and the UPS are cleared. The power was lost inside the PC: the power supply first (it can cut "
+                       "out within milliseconds, faster than the rails are read), then the board. Check its cables "
+                       "inside, then try another power supply; undo any overclock (XMP / EXPO) and BIOS changes too."]
+        if "unknown" in upses:
+            advice += ["The UPS was on wall power at its last reading, but its battery wasn't read after the boot, so "
+                       "a switch too short to report can't be ruled out."]
     elif "none" in whys:
         advice += ["Windows recorded no reason: the power was cut, or the PC froze too hard to record anything. Check "
                    "the power cables at both ends, and anything between the wall and the PC (a power strip, a UPS and "
@@ -305,7 +324,9 @@ def check_power_offs(x):
                    "A power supply that trips under load cuts out within milliseconds, so steady rails up to the last "
                    "reading don't clear it. If it went off under heavy load (a game, a render), the supply is the "
                    "first suspect; if it went off while idle, the wall power, the UPS, and anything changed in the "
-                   "BIOS."]
+                   "BIOS.",
+                   "A UPS with a USB cable: plug it into the PC, and HW Blackbox reads it (from 1.3.0), so the next "
+                   "report says whether the wall power or the UPS was the cause."]
     advice.append("Each one has a report on the Incidents tab, with the last readings before it.")
     return finding("power", "Power-offs", "bad" if len(week) >= 2 else "warn",
                    "%d in the last 30 days%s" % (len(month), " (%d this week)" % len(week) if week else ""),
@@ -313,6 +334,92 @@ def check_power_offs(x):
 
 
 FLAT = re.compile(r"[0-5](?:\.\d+)? %, on battery")       # (the last sample before it: 5 % or less, unplugged)
+
+
+def ups_said(text):
+    """A power-off report's "UPS:" line (ups.verdict) as (what it points at: "battery", "wall" or "unknown"; a few
+    words for the list), or (None, None) without one."""
+    text = text or ""
+    if not text:
+        return None, None
+    if text.startswith("on battery from") or "ran out" in text:
+        return "battery", "the UPS on battery"
+    if "most likely ran on battery" in text:
+        return "battery", "the UPS's battery had run"
+    if "didn't run on battery" in text:
+        return "wall", "the UPS on wall power throughout"
+    if text.startswith("on wall power"):
+        return "unknown", "the UPS on wall power"
+    return None, "UPS: " + text[:60]
+
+
+def check_ups(x):
+    """A UPS on USB (1.3.0): on battery now, its warnings, its last self-test, and its switches to battery in the last
+    7 days. None when there's no UPS."""
+    u = x.status.get("ups") or {}
+    recs = sorted((r for r in x.records if r.get("kind") == "ups" and x.now - r["t"] <= 7 * DAY), key=lambda r: r["t"])
+    if not u and not recs:
+        return None
+    name = " ".join(v for v in (u.get("maker"), u.get("model")) if v) or "The UPS"
+    flags = set(u.get("flags") or [])
+    seen, advice = [], []
+    if u:
+        from .ups import describe_state
+        seen.append("Now: %s" % (describe_state(u) if u.get("answering") else "not answering over USB"))
+        if u.get("battery_v") is not None:
+            seen.append("Its battery: %g V%s; last self-test: %s" % (
+                u["battery_v"], " (%g V nominal)" % u["battery_nominal_v"] if u.get("battery_nominal_v") else "",
+                {"none run": "none since it was last plugged in or turned on", None: "not reported"}.get(
+                    u.get("test"), u.get("test"))))
+        if u.get("transfer_low_v") and u.get("transfer_high_v"):
+            seen.append("It switches to battery below %d V or above %d V" % (u["transfer_low_v"], u["transfer_high_v"]))
+    from .ups import fmt_secs
+    switches = []
+    for r in recs:
+        if r.get("event") == "on battery":
+            back = next((b for b in recs if b.get("event") == "back on wall power" and b["t"] >= r["t"]), None)
+            switches.append((r, back))
+            seen.append("%s: on battery%s%s" % (
+                when(r["t"], x.now), " for %s" % fmt_secs(back.get("on_battery_s") or back["t"] - r["t"]) if back
+                else "",
+                ", %g V in just before" % r["input_v_before"] if isinstance(r.get("input_v_before"), (int, float))
+                else ""))
+    for r in recs:
+        if r.get("event") == "self-test" and r.get("result") in ("warning", "error"):
+            seen.append("%s: its self-test %s" % (when(r["t"], x.now), "failed" if r["result"] == "error" else
+                                                  "found the battery weak"))
+    level, summary = "ok", "On wall power; no switch to battery in the last 7 days"
+    if switches:
+        longest = max((b.get("on_battery_s") or 0) if b else 0 for _r, b in switches)
+        level, summary = "info", "Switched to battery %d time%s in the last 7 days%s" % (
+            len(switches), "" if len(switches) == 1 else "s", " (the longest %s)" % fmt_secs(longest) if longest else "")
+        advice.append("A switch is the UPS doing its job: the wall power dipped or went. Frequent short ones mean the "
+                      "wall power sags (a big appliance starting on the same circuit, or the wiring): the Events tab "
+                      "has each, with the wall voltage just before it.")
+    if u and not u.get("answering"):
+        level, summary = "warn", "%s isn't answering over USB" % name
+        advice.append("Check the USB cable between the UPS and the PC, and that the UPS is on.")
+    if u.get("test") == "warning":
+        level, summary = "warn", "%s's last self-test found its battery weak" % name
+    if u.get("on_battery"):
+        level, summary = "bad", "On battery now%s" % (
+            ": about %d min left" % u["runtime_min"] if u.get("runtime_min") is not None else "")
+        advice.insert(0, "Save your work: HW Blackbox doesn't shut the PC down, and the PC goes off when the UPS's "
+                         "battery runs out.")
+    bad = flags & {"overload", "replace battery", "low battery", "shutdown imminent", "internal failure", "too hot"}
+    if bad or u.get("test") == "error":
+        level = "bad"
+        summary = "%s: %s" % (name, ", ".join(sorted(bad)) if bad else "its last self-test failed")
+    if "overload" in flags:
+        advice.append("Move something off the UPS's battery outlets (a printer, a heater): the battery side should "
+                      "carry only the PC and what must stay on with it.")
+    if "replace battery" in flags or u.get("test") in ("warning", "error"):
+        advice.append("Replace the UPS's battery (its maker sells the pack for this model), then run its self-test.")
+    elif u and u.get("test") in (None, "none run"):
+        advice.append("A battery's wear only shows under load: run the UPS's self-test (its manual says how; it runs "
+                      "on battery for a few seconds). Save your work first: if the PC goes off during it, the battery "
+                      "is worn.")
+    return finding("ups", "UPS", level, summary, "now and the last 7 days", seen, advice, "#events")
 
 
 def check_crashes(x):
@@ -985,7 +1092,8 @@ def check_uptime(x):
 def run(d):
     x = Inputs(d)
     checks = []
-    steps = [check_problems, check_power_offs, check_hardware, check_crashes, check_display_resets, check_drives,
+    steps = [check_problems, check_power_offs, check_ups, check_hardware, check_crashes, check_display_resets,
+             check_drives,
              lambda x: check_temperature(x, "cpu_temp_c", "CPU", 85, 95, 3, CPU_HEAT),
              lambda x: check_temperature(x, "gpu_temp_c", "GPU", 83, 90, 6, GPU_HEAT),
              check_rails, check_throttle, check_busy, check_memory, check_ram, check_vram, check_battery, check_sleep,

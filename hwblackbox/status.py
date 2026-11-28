@@ -65,7 +65,18 @@ def host_facts():
 # report through the sensor's last_reported, which an alert for "gone quiet" can use.
 HA_KEYS = ("sensors", "rails", "cpu_temperature", "watcher", "session_agent", "boot", "last_incident",
            "last_shutdown", "last_power_loss", "last_power_loss_died_at", "windows_update", "last_hardware_error",
-           "last_drive_error", "drives")
+           "last_drive_error", "drives", "ups", "ups_last_event")
+
+# A UPS's readings, as sensors of their own in Home Assistant (from 1.3.0): numbers with units, so Home Assistant
+# charts them and keeps their long-term statistics. (key in the reading, the entity's ending, its name, unit,
+# device class)
+UPS_SENSORS = (("input_v", "input_voltage", "UPS input voltage", "V", "voltage"),
+               ("output_v", "output_voltage", "UPS output voltage", "V", "voltage"),
+               ("load_w", "load", "UPS load", "W", "power"),
+               ("load_pct", "load_percent", "UPS load (of its capacity)", "%", None),
+               ("charge_pct", "battery", "UPS battery", "%", "battery"),
+               ("runtime_min", "runtime", "UPS runtime", "min", "duration"),
+               ("battery_v", "battery_voltage", "UPS battery voltage", "V", "voltage"))
 
 
 PAWNIO_HOW = ("run Setup.exe again and answer yes to installing it (or, as admin: winget install namazso.PawnIO, "
@@ -184,6 +195,13 @@ def build(svc):
         a["ports_listening"] = svc.ports.listening_count()
     if svc.ports.error:
         problems.append("The port check failed: %s" % svc.ports.error)
+    # the UPS (when there's one on USB): its state for Home Assistant, and what needs a person as problems
+    ups = getattr(svc, "ups", None)
+    if ups is not None and ups.state_word():
+        a["ups"] = ups.state_word()
+        if ups.last_event:
+            a["ups_last_event"] = ups.last_event
+        problems.extend(ups.problems())
     free = svc.disks.free_gb()
     if free is not None:
         a["disk_free_gb"] = round(free, 1)
@@ -231,6 +249,7 @@ def write(svc, state, problems, attrs):
         "event_logs": {log: pos is not None for log, pos in svc.watcher.events.last.items()},
         # (the port check's last look: ports.json is written only when the table changes, from 1.2.0)
         "ports_checked": iso_at(svc.ports.checked) if getattr(svc.ports, "checked", None) else None,
+        "ups": svc.ups.view() if getattr(svc, "ups", None) is not None else None,
         "config_error": svc.cfg.get("error"), "data_dir": paths.P.data,
         "last_dirty_shutdown": last_dirty_shutdown()}, durable=True)
 
@@ -245,3 +264,38 @@ def ha_payload(svc, state, problems, attrs):
     out.update({"problems": problems, "friendly_name": ha.get("name") or "HW Blackbox", "icon": "mdi:monitor-eye",
                 "version": VERSION})
     return {"state": state, "attributes": out}
+
+
+def ha_ups_states(svc):
+    """[(entity, its state)] for the UPS's sensors in Home Assistant: its readings, and its state in words with the
+    rest as attributes. [] without a UPS, or with ups.home_assistant false. A UPS that stops answering reads
+    "unavailable" (Home Assistant leaves those out of its charts and statistics)."""
+    ups = getattr(svc, "ups", None)
+    if ups is None or not ups.state_word() or not (svc.cfg.get("ups") or {}).get("home_assistant", True):
+        return []
+    base = (svc.cfg.get("home_assistant") or {}).get("ups_entities") or "sensor.%s_ups" % _slug(socket.gethostname())
+    host = socket.gethostname()
+    v = ups.view() or {}
+    answering = v.get("answering")
+    out = []
+    for key, end, name, unit, cls in UPS_SENSORS:
+        val = v.get(key) if answering else None
+        attrs = {"unit_of_measurement": unit, "state_class": "measurement", "friendly_name": "%s %s" % (host, name)}
+        if cls:
+            attrs["device_class"] = cls
+        else:
+            attrs["icon"] = "mdi:gauge"
+        out.append(("%s_%s" % (base, end), {"state": "unavailable" if val is None else val, "attributes": attrs}))
+    model = " ".join(x for x in (v.get("maker"), v.get("model")) if x)
+    out.append(("%s_status" % base, {"state": ups.state_word(), "attributes": {
+        "friendly_name": "%s UPS" % host, "icon": "mdi:battery-charging-high" if v.get("on_battery") is False
+        else "mdi:battery-alert", "model": model or None, "flags": v.get("flags") or [],
+        "last_event": v.get("last_event"), "on_battery_since": v.get("on_battery_since"),
+        "self_test": v.get("test"), "nominal_va": v.get("nominal_va"), "nominal_w": v.get("nominal_w"),
+        "transfer_low_v": v.get("transfer_low_v"), "transfer_high_v": v.get("transfer_high_v")}}))
+    return out
+
+
+def _slug(text):
+    from .config import slug
+    return slug(text)

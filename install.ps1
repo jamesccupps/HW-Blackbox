@@ -354,7 +354,7 @@ function Swap-Program([string]$New, [string]$To, [string]$Aside, $Manifest) {
       Say "in place: $To"
       return $true
     }
-    # (until 1.2.1 the install stopped here, the old program put back)
+    # (until 1.3.0 the install stopped here, the old program put back)
     Say "  (the new folder can't be renamed, so its files are copied instead: $why)"
     if ($moved) {
       $back = Rename-Patiently $Aside (Split-Path $To -Leaf) $script:MoveWait
@@ -477,7 +477,7 @@ Stop-HWBlackbox
 Say "== 4. Put it in $Dest"
 if (-not (Swap-Program $Stage $Dest $Old $manifest)) {
   # (the old program, as it was: started again, the service and this session's agent, so an update that couldn't go
-  # in leaves the PC watched. Until 1.2.1 the agent waited for the next sign-in.)
+  # in leaves the PC watched. Until 1.3.0 the agent waited for the next sign-in.)
   if (Get-Service -Name $Service -ErrorAction SilentlyContinue) {
     try { Start-Service -Name $Service; Say 'started the installed HW Blackbox again' } catch { Say "  starting the service: $($_.Exception.Message)" }
     $why = Start-Agent

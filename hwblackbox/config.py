@@ -41,8 +41,13 @@ def defaults():
         # listening}); "ignore": ports two programs may share.
         "ports": {"expected": {}, "ignore": [], "down_after_min": 5},
         # A status for Home Assistant every minute (a sensor entity). env_file: HA_URL=... and HA_TOKEN=... lines.
+        # ups_entities: the UPS's sensors' names begin with this (sensor.<pc>_ups_input_voltage, ...).
         "home_assistant": {"enabled": False, "env_file": os.path.join(paths.P.secrets, "home_assistant.env"),
-                           "entity": "sensor.%s_hw_blackbox" % slug(HOST), "name": "%s HW Blackbox" % HOST},
+                           "entity": "sensor.%s_hw_blackbox" % slug(HOST), "name": "%s HW Blackbox" % HOST,
+                           "ups_entities": "sensor.%s_ups" % slug(HOST)},
+        # A UPS on USB, read (never written: ups.py) when there is one: its log (logs\ups_*.csv) kept keep_days; its
+        # readings sent to Home Assistant as sensors of their own when that's on and home_assistant is true.
+        "ups": {"enabled": True, "keep_days": 183, "home_assistant": True},
         # The page. "milestones": [{"at": "2026-10-08T19:03:00", "text": "..."}], marked on the charts.
         "dashboard": {"enabled": True, "port": 9070, "milestones": []},
         # The Windows drive: a problem below disk_warn_gb free, or when it loses disk_drop_gb within an hour and at that
@@ -75,6 +80,7 @@ def _fits(default, val):
 EITHER = {("sensors", "lhm_gpu"): (str, bool)}
 RANGES = {("sensors", "keep_days"): (1, 3650), ("sensors", "rails_keep_days"): (1, 3650),
           ("events", "keep_days"): (1, 3650), ("ports", "down_after_min"): (0, 1440), ("dashboard", "port"): (1, 65535),
+          ("ups", "keep_days"): (1, 3650),
           ("disk_warn_gb",): (0, 1 << 20), ("disk_drop_gb",): (0, 1 << 20)}
 RAILS_MIN = 0.05
 
@@ -108,6 +114,11 @@ def _merge(cfg, user):
     for key, val in user.items():
         if key not in cfg:
             continue
+        if key == "home_assistant" and isinstance(val, dict) and "ups_entities" in val and not (
+                isinstance(val["ups_entities"], str) and re.match(r"^sensor\.[a-z0-9_]+$", val["ups_entities"])):
+            errors.append("home_assistant.ups_entities: %s isn't a sensor's name (sensor.my_pc_ups)" %
+                          json.dumps(val["ups_entities"])[:40])
+            val = {k: v for k, v in val.items() if k != "ups_entities"}
         if key == "watch":
             if isinstance(val, list) and val:
                 cfg["watch"] = _rules(val, errors)

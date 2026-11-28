@@ -64,7 +64,19 @@ FLIGHT = collections.OrderedDict([
 RAILS = ("v12_v", "v5_v", "v33_v", "vcore_v", "vsoc_v", "cpu_power_w", "cpu_temp_c")
 # records worth a line on the Events page (the rest are bulky or minute-by-minute)
 EVENT_KINDS = {"exit", "start", "winevent", "shutdown", "power", "session", "display", "taskbar", "port", "startup",
-               "stop", "error", "agent", "clock", "sensors", "power_off_report", "boot_part", "logs"}
+               "stop", "error", "agent", "clock", "sensors", "power_off_report", "boot_part", "logs", "ups"}
+# a UPS's log (logs\ups_*.csv, 1.3.0) as chart columns: "ups:" and its column
+UPS = "ups:"
+UPS_COLS = collections.OrderedDict([
+    ("ups:input_v", ("UPS input voltage (the wall)", "V", "UPS")),
+    ("ups:output_v", ("UPS output voltage", "V", "UPS")),
+    ("ups:load_w", ("UPS load", "W", "UPS")),
+    ("ups:load_pct", ("UPS load (of its capacity)", "%", "UPS")),
+    ("ups:charge_pct", ("UPS battery charge", "%", "UPS")),
+    ("ups:runtime_min", ("UPS runtime", "min", "UPS")),
+    ("ups:battery_v", ("UPS battery voltage", "V", "UPS")),
+    ("ups:on_battery", ("UPS on battery (1) or wall power (0)", "", "UPS")),
+])
 # the kinds a session agent writes: the only ones taken from sessions\ (which every user can write a folder in)
 AGENT_KINDS = {"display", "taskbar", "shutdown", "startup", "stop", "error"}
 POWEROFF_NAME = re.compile(r"incident_\d{8}_\d{6}\.txt$")
@@ -199,8 +211,9 @@ class FlightCache:
             c["size"] = size
             return c
 
-    def rows_between(self, start, end, cols):
-        """(times, {col: values}) for start <= t <= end, across the day files that cover it."""
+    def rows_between(self, start, end, cols, prefix="flight_"):
+        """(times, {col: values}) for start <= t <= end, across the day files that cover it (the UPS's log too, by
+        its prefix: the same layout, the column names in its first row)."""
         days = []
         d = dt.date.fromtimestamp(start)
         while d <= dt.date.fromtimestamp(end):
@@ -208,7 +221,7 @@ class FlightCache:
             d += dt.timedelta(days=1)
         ts, out = [], {c: [] for c in cols}
         for d in days:
-            c = self.get("flight_%s.csv" % d.strftime("%Y%m%d"))
+            c = self.get("%s%s.csv" % (prefix, d.strftime("%Y%m%d")))
             if not c or not c["t"]:
                 continue
             i, j = bisect.bisect_left(c["t"], start), bisect.bisect_right(c["t"], end)
@@ -220,6 +233,7 @@ class FlightCache:
 
 
 FLIGHT_CACHE = FlightCache()
+UPS_CACHE = FlightCache()               # (the UPS's days apart: a week of both would push each other out)
 
 
 def bucketed(ts, series, start, end, points):
@@ -372,6 +386,7 @@ def api_history(q):
     want = list(dict.fromkeys((q.get("cols") or "cpu_temp_c,gpu_temp_c").split(",")))[:64]
     cols = [c for c in want if c in FLIGHT]
     dcols = [c for c in want if c.startswith(DISK)]
+    ucols = [c for c in want if c in UPS_COLS]
     hours = min(24 * 7, max(0.25, float(q.get("hours") or 6)))
     points = min(2000, max(50, int(q.get("points") or 600)))
     end = time.time()
@@ -391,8 +406,28 @@ def api_history(q):
             out["series"][c] = hold(b["series"][c], b["t"]) if b["t"] else empty_series(len(out["t"]))
             meta[c] = disk_meta(c[len(DISK):])
             rows += len(dts)
+    if ucols:
+        uts, vals = UPS_CACHE.rows_between(start, end, [c[len(UPS):] for c in ucols], prefix="ups_")
+        b = bucketed(uts, {UPS + k: v for k, v in vals.items()}, start, end, points)
+        if b["t"] and not out["t"]:                 # (no 5-second rows in the range: the UPS's buckets set the axis)
+            out["t"], out["step"] = b["t"], b["step"]
+            out["series"] = {k: empty_series(len(b["t"])) for k in out["series"]}
+        for c in ucols:
+            out["series"][c] = b["series"][c] if b["t"] else empty_series(len(out["t"]))
+            label, unit, group = UPS_COLS[c]
+            meta[c] = {"label": label, "unit": unit, "group": group}
+        rows += len(uts)
     out.update({"cols": meta, "start": start, "end": end, "rows": rows})
     return out
+
+
+def ups_logged():
+    """Is there a UPS log from the last week (the chart list offers the UPS then)?"""
+    try:
+        cutoff = (dt.date.today() - dt.timedelta(days=7)).strftime("%Y%m%d")
+        return any(f.startswith("ups_") and f[4:12] >= cutoff for f in os.listdir(paths.P.logs))
+    except OSError:
+        return False
 
 
 def hold(series, t, seconds=90):
@@ -419,7 +454,9 @@ def api_flight_columns(q):
     battery = cached("battery", 300, has_battery)          # (a desktop's chart list doesn't offer a battery)
     return {"cols": [{"id": c, "label": l, "unit": u, "group": g} for c, (l, u, g) in FLIGHT.items()
                      if battery or g != "Battery"] +
-                    [dict(disk_meta(d), id=DISK + d) for d in cached("drives", 300, logged_drives)]}
+                    [dict(disk_meta(d), id=DISK + d) for d in cached("drives", 300, logged_drives)] +
+                    ([{"id": c, "label": l, "unit": u, "group": g} for c, (l, u, g) in UPS_COLS.items()]
+                     if cached("ups_logged", 300, ups_logged) else [])}
 
 
 # the drives' free space (logs\disks_YYYYMMDD.csv, a row per drive a minute) ------------------------------------------
@@ -653,7 +690,7 @@ def diagnose_inputs(now=None):
                                 pass
                             continue
                         elif '"kind": "exit"' not in line and '"kind": "winevent"' not in line and \
-                                '"kind": "power"' not in line:
+                                '"kind": "power"' not in line and '"kind": "ups"' not in line:
                             continue
                         try:
                             rec = json.loads(line)
@@ -666,7 +703,7 @@ def diagnose_inputs(now=None):
                             continue
                         if agent and rec.get("kind") == "display" and t >= day:
                             displays.append(t)
-                        elif not agent and rec.get("kind") in ("exit", "winevent", "power"):
+                        elif not agent and rec.get("kind") in ("exit", "winevent", "power", "ups"):
                             rec["t"] = t
                             ins = rec.get("inserts") or []
                             if rec.get("source") == "Application Error" and not rec.get("program") and len(ins) > 10:
@@ -807,6 +844,8 @@ def power_offs():
             WHY_41[name] = why
         m = re.search(r"^Battery:\s+(.+?)\s+\(the last", text, re.MULTILINE)
         battery = m.group(1) if m else None
+        m = re.search(r"^UPS:\s+(.+)$", text, re.MULTILINE)           # (1.3.0: a UPS on USB)
+        ups = m.group(1).strip() if m else None
         rails = None
         if last_rails:
             v = last_rails[2].split(",")
@@ -816,7 +855,7 @@ def power_offs():
         out.append({"report": name, "boot": boot, "went_down": died,
                     "gap_s": round(b - d, 1) if b and d and b >= d else None,
                     "windows_estimate": est.group(1) if est else None, "last_rails": rails, "why": why or None,
-                    "battery": battery})
+                    "battery": battery, "ups": ups})
     return out
 
 
@@ -915,7 +954,7 @@ def api_programs_at(q):
 # One file to hand over: a report, the day logs around it and the status, as a zip the page saves ------------------------
 
 ZIP_LOGS = (("flight_", ".csv"), ("rails_", ".csv"), ("programs_", ".csv"), ("disks_", ".csv"), ("drives_", ".csv"),
-            ("events_", ".jsonl"))
+            ("ups_", ".csv"), ("events_", ".jsonl"))
 ZIP_README = """HW Blackbox %s: a report and the logs around it, saved from the page on %s.
 
 %s            the report
@@ -923,6 +962,7 @@ logs\\            the day logs of the day(s) it covers (a .gz is packed: 7-Zip o
   flight_*        every reading every 5 s          rails_*     the fast lane (4 a second with a board sensor chip)
   programs_*      each program's use, a minute     disks_*     the drives' free space, a minute
   drives_*        the drives' health counters       events_*    the service's records (JSON, a line each)
+  ups_*           a UPS on USB: its voltages, load and battery (every 5 s; every second while anything's wrong)
 status.json       HW Blackbox's status when this was saved
 
 What's in it: the PC's readings, the programs that ran (with their command lines, passwords and tokens hidden) and
@@ -1148,9 +1188,11 @@ def describe(rec, t, src="service", agent=None):
         text = "AppWatch's boot part: %s (%s)" % (rec.get("event"), rec.get("why"))
     elif k == "logs":
         text = "Packed %s old day logs into .csv.gz (a tenth of the size; read as before)" % rec.get("files")
+    elif k == "ups":
+        text, level = describe_ups(rec)
     group = {"exit": "apps", "start": "apps", "taskbar": "apps", "display": "apps", "session": "sessions",
              "winevent": "windows", "shutdown": "power", "power": "power", "port": "ports", "clock": "power",
-             "power_off_report": "power"}.get(k, "monitor")
+             "power_off_report": "power", "ups": "power"}.get(k, "monitor")
     # (1001 is also Windows Error Reporting's id for an app's report: by its source here)
     if k == "winevent" and (rec.get("id") in (41, 6008, 12, 13, 1074, 506, 507) or rec.get("source") in (
             "Microsoft-Windows-Power-Troubleshooter", "BugCheck", "Microsoft-Windows-WER-SystemErrorReporting")):
@@ -1158,6 +1200,58 @@ def describe(rec, t, src="service", agent=None):
     if k == "winevent" and (hardware_error(rec) or disk_error(rec) or (rec.get("source"), rec.get("id")) == THROTTLE):
         group = "hardware"
     return {"t": t, "kind": k, "group": group, "level": level, "text": text, "src": src, "rec": rec}
+
+
+UPS_FLAG_TEXT = {
+    "low battery": ("The UPS's battery is low", "bad"), "shutdown imminent": ("The UPS is about to cut the power", "bad"),
+    "runtime limit": ("The UPS's runtime is under its limit", "bad"), "empty": ("The UPS's battery is empty", "bad"),
+    "replace battery": ("The UPS says its battery needs replacing", "bad"), "overload": ("The UPS is overloaded", "bad"),
+    "internal failure": ("The UPS reports an internal failure", "bad"), "too hot": ("The UPS is too hot", "bad"),
+    "communication lost": ("The UPS lost its own connection", "warn"),
+    "boost": ("The UPS is raising the voltage (AVR boost): the wall power is low", "info"),
+    "buck": ("The UPS is lowering the voltage (AVR buck): the wall power is high", "info")}
+
+
+def describe_ups(rec):
+    """(the Events tab's line, its level) for a "ups" record (ups.py)."""
+    ev = rec.get("event") or "?"
+    v = lambda key: ("%g V" % rec[key]) if isinstance(rec.get(key), (int, float)) else "?"    # noqa: E731
+    left = ", ".join(x for x in ("battery %d %%" % rec["charge_pct"] if rec.get("charge_pct") is not None else "",
+                                 "about %d min" % rec["runtime_min"] if rec.get("runtime_min") is not None else "") if x)
+    if ev == "connected":
+        tv = rec.get("transfer_v") or [None, None]
+        return ("UPS connected: %s%s%s" % (" ".join(x for x in (rec.get("maker"), rec.get("model")) if x) or "a UPS",
+                                           " (%s VA, %s W)" % (rec.get("nominal_va"), rec.get("nominal_w"))
+                                           if rec.get("nominal_va") else "",
+                                           "; it switches to battery below %s V or above %s V" % tuple(tv)
+                                           if all(tv) else ""), "info")
+    if ev == "not answering":
+        return "The UPS stopped answering over USB (its cable, or it was turned off)", "warn"
+    if ev == "on battery":
+        if rec.get("already"):
+            return "The UPS was on battery when HW Blackbox started%s" % (": " + left if left else ""), "bad"
+        return "The UPS switched to battery: the wall power went (%s in just before)%s" % (
+            v("input_v_before"), "; " + left if left else ""), "bad"
+    if ev == "back on wall power":
+        s = rec.get("on_battery_s")
+        return "The wall power is back: the UPS ran on battery%s%s" % (
+            " for %s" % human_secs(s) if isinstance(s, (int, float)) else "", " (%s)" % left if left else ""), "warn"
+    if ev == "self-test":
+        r = rec.get("result")
+        return "The UPS's self-test: %s" % {"passed": "passed", "warning": "its battery is weak",
+                                            "error": "failed, its battery needs replacing",
+                                            "aborted": "stopped before the end"}.get(r, r), \
+            "info" if r == "passed" else "bad" if r == "error" else "warn"
+    over = ev.endswith(" over")
+    word = ev[:-5] if over else ev
+    text, level = UPS_FLAG_TEXT.get(word, ("The UPS: %s" % word, "warn"))
+    if over:
+        return "%s: over" % text.split(":")[0], "info"
+    if word in ("boost", "buck"):
+        text += " (%s in)" % v("input_v")
+    elif left:
+        text += " (%s)" % left
+    return text, level
 
 
 def api_ports(q):
@@ -1506,6 +1600,7 @@ def start(port):
         while True:
             time.sleep(60)
             FLIGHT_CACHE.drop_if_idle()
+            UPS_CACHE.drop_if_idle()
             if time.time() - Handler.last_request > FlightCache.IDLE and dropped < Handler.last_request:
                 drop_caches()
                 dropped = time.time()
