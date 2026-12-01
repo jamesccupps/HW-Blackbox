@@ -439,7 +439,7 @@ if ($Uninstall) {
 
 # ---------------------------------------------------------------------------------------------------------------------
 Say '== 1. Check the build'
-foreach ($f in 'python\pythonw.exe', 'python\python312._pth', 'app\hwblackbox\__init__.py', 'app\lib\LibreHardwareMonitorLib.dll', 'MANIFEST.json') {
+foreach ($f in 'python\pythonw.exe', 'python\python314._pth', 'app\hwblackbox\__init__.py', 'app\lib\LibreHardwareMonitorLib.dll', 'MANIFEST.json') {
   if (-not (Test-Path (Join-Path $PSScriptRoot $f))) { Say "the build is incomplete: $f is missing (run tools\build.py)"; exit 1 }
 }
 $manifest = Get-Content (Join-Path $PSScriptRoot 'MANIFEST.json') -Raw | ConvertFrom-Json

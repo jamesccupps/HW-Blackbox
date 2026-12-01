@@ -167,7 +167,7 @@ What keeps it reliable:
   plugged in or not, the rate it charges or drains, its wear), the 5-second log records the charge and whether it
   was plugged in, and a power-off report says what the battery was at just before. The fast log has the CPU's power
   and temperature once a second, and Diagnose says how much charge the laptop lost while asleep.
-- **To build:** Python 3.12 (64-bit), and LibreHardwareMonitorLib's DLLs in `lib\` (see [Building](#building)). The
+- **To build:** Python 3.14 (64-bit), and LibreHardwareMonitorLib's DLLs in `lib\` (see [Building](#building)). The
   installed program carries its own Python, so nothing else is needed on the PC.
 
 ## Install, in detail
@@ -458,7 +458,7 @@ an hour either side of a moment).
 ## Building
 
 ```powershell
-py -3.12 -m venv .venv
+py -3.14 -m venv .venv
 .venv\Scripts\python.exe -m pip install --require-hashes --only-binary=:all: -r requirements.txt
 .venv\Scripts\python.exe tools\fetch_lib.py      # lib\: LibreHardwareMonitorLib and its DLLs, from NuGet, by SHA-256
 .venv\Scripts\python.exe tools\build.py --zip    # -> build\HWBlackbox, and dist\HWBlackbox-<version>-win64.zip
@@ -470,7 +470,7 @@ What `build.py` does:
 - It copies the interpreter and its standard library (without tests, tkinter or IDLE), plus the packages the program
   uses (and nothing else installed in the venv), into `build\HWBlackbox\python\`. It prints the Python version, which
   the release notes say.
-- A `python312._pth` file fixes the module path to those folders only.
+- A `python314._pth` file fixes the module path to those folders only.
 - It compiles everything and checks that the result runs on its own.
 - It compiles `Setup.exe` (`tools\setup`) with the C# compiler that comes with Windows (.NET Framework 4's).
 - It writes `MANIFEST.json` with every file's SHA-256 for the installer to check.

@@ -13,6 +13,15 @@ Three parts, one install:
 """
 
 NAME = "HW Blackbox"
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 SERVICE = "HWBlackbox"                 # the Windows service
 AGENT_TASK = "HWBlackboxAgent"         # the scheduled task that starts the agent at sign-in
+
+# The installed program's Python runs without the site module (from 1.4.0: its ._pth file has no "import site", which
+# would also put the user's own site-packages on the path), so pywin32.pth isn't read: its folders are in the ._pth,
+# and its one line of setup, the folder Windows loads pywin32's DLLs from, is done here. (In a venv, site has done it
+# already: once more changes nothing.)
+try:
+    import pywin32_bootstrap  # noqa: F401
+except ImportError:
+    pass

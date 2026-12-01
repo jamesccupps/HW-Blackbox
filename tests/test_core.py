@@ -3338,6 +3338,48 @@ class NewIn131Test(TempData):
         self.assertFalse(seen.again("a", now=1_000_000.0 + 86400 + events.SeenReports.KEEP + 1))
 
 
+class NewIn140Test(unittest.TestCase):
+    """1.4.0: the release's Python is 3.14, named the same everywhere, and the shipped Python runs without the site
+    module (which put the user's own site-packages on the path), with pywin32's setup done by the program."""
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def text(self, *rel):
+        with open(os.path.join(self.ROOT, *rel), encoding="utf-8") as f:
+            return f.read()
+
+    def test_one_python_everywhere(self):
+        import re
+        sys.path.insert(0, os.path.join(self.ROOT, "tools"))
+        try:
+            import build
+        finally:
+            sys.path.pop(0)
+        self.assertEqual((build.PY, build.PY_TAG), ((3, 14), "314"))
+        self.assertIn("python314.dll", build.RUNTIME_FILES)
+        self.assertIn("_cffi_backend.cp314-win_amd64.pyd", build.SITE_ALLOW)
+        release = re.search(r'python-version: "([\d.]+)"', self.text(".github", "workflows", "release.yml")).group(1)
+        tests = re.search(r'python-version: "([\d.]+)"', self.text(".github", "workflows", "tests.yml")).group(1)
+        self.assertEqual((release.rsplit(".", 1)[0], tests), ("3.14", "3.14"))      # (the release: an exact 3.14.x)
+        self.assertIn("Python 3.14, 64-bit Windows", self.text("requirements.txt"))
+        self.assertIn("py -3.14 -m venv .venv", self.text("requirements.txt"))
+        self.assertIn("'python\\python314._pth'", self.text("install.ps1"))
+        self.assertIn("py -3.14 -m venv .venv", self.text("README.md"))
+
+    def test_the_shipped_python_has_no_site(self):
+        sys.path.insert(0, os.path.join(self.ROOT, "tools"))
+        try:
+            import build
+        finally:
+            sys.path.pop(0)
+        lines = build.PTH.splitlines()
+        self.assertNotIn("import site", lines)
+        self.assertEqual(lines[lines.index("Lib\\site-packages"):],
+                         ["Lib\\site-packages", "..\\app", "Lib\\site-packages\\win32",
+                          "Lib\\site-packages\\win32\\lib"])
+        self.assertRegex(self.text("hwblackbox", "__init__.py"), r"try:\s+import pywin32_bootstrap.*\s+except ImportError")
+        self.assertIn("assert sys.flags.no_site", self.text("tools", "build.py"))
+
+
 def parse_epoch(text):
     from hwblackbox.util import parse_iso
     return round(parse_iso(text), 3)

@@ -8,8 +8,12 @@ changing or releasing it.
 
 - Tests: `build\HWBlackbox\python\python.exe tests\test_core.py` (or `python -m unittest discover -s tests`). GitHub's
   runner is elevated: a new file there is owned by the administrators, not the user, so tests about owners set them.
-- Build: `.venv\Scripts\python.exe tools\build.py [--zip]` (the venv from `requirements.txt`; `lib\` holds
-  LibreHardwareMonitorLib 0.9.6 and its DLLs, checked by SHA-256).
+- Build: `.venv\Scripts\python.exe tools\build.py [--zip]` (the venv from `requirements.txt`, Python 3.14 from 1.4.0;
+  `lib\` holds LibreHardwareMonitorLib 0.9.6 and its DLLs, checked by SHA-256). The Python is named in `build.PY`,
+  `requirements.txt` (cffi's and pywin32's wheel hashes are per Python), both workflows' `python-version` and
+  `install.ps1`'s `python314._pth`: change them together (`NewIn140Test` checks). The shipped `._pth` has no
+  `import site` (it would add the user's own site-packages), so a package needing a `.pth` file's setup gets it in
+  `hwblackbox\__init__.py`, as pywin32's does.
 - Try it next to the installed one: `python -m hwblackbox console --test --data-dir C:\temp\hwb --run-for 120` and
   `python -m hwblackbox agent --test --data-dir C:\temp\hwb`.
 - Demo data and screenshots: `tools\make_demo.py`, `tools\screenshots.py` (made-up data only).

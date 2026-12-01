@@ -11,7 +11,7 @@ The MPL-2.0 libraries' source code is at the links below.
 
 | Software | Version | License | Where |
 |---|---|---|---|
-| [CPython](https://www.python.org) (the interpreter and its standard library) | 3.12 | Python Software Foundation License | `python\` (its `LICENSE.txt`) |
+| [CPython](https://www.python.org) (the interpreter and its standard library) | 3.14 | Python Software Foundation License | `python\` (its `LICENSE.txt`) |
 | [LibreHardwareMonitorLib](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) | 0.9.6 | Mozilla Public License 2.0 | `app\lib\LibreHardwareMonitorLib.dll` |
 | [HidSharp](http://software.seekye.com/hidsharp) | 2.6.4 | Apache License 2.0 | `app\lib\HidSharp.dll` |
 | [RAMSPDToolkit](https://github.com/Blacktempel/RAMSPDToolkit) (LibreHardwareMonitorLib's dependency) | 1.4.2 | Mozilla Public License 2.0 | `app\lib\RAMSPDToolkit-NDD.dll` |

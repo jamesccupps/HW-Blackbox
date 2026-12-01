@@ -232,7 +232,7 @@ def _admins_folder(path):
     if _is_link(path):
         os.unlink(path) if os.path.islink(path) else os.rmdir(path)
     elif os.path.lexists(path):
-        shutil.rmtree(path)               # (it doesn't go into links: Python 3.12 removes a junction it meets)
+        shutil.rmtree(path)               # (it doesn't go into links: from Python 3.12 it removes a junction it meets)
     sa = win32security.SECURITY_ATTRIBUTES()
     sa.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(ADMINS_ONLY, 1)
     win32file.CreateDirectory(path, sa)

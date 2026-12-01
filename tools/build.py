@@ -2,7 +2,7 @@ r"""Build the folder the installer copies to C:\Program Files\HWBlackbox:
 
   python\          a private Python: the interpreter and the standard library (copied from the Python this runs on,
                    without its tests, tkinter, IDLE and its own site-packages), the packages HW Blackbox needs (copied
-                   from this venv's site-packages), and python312._pth, which fixes the module path to these folders
+                   from this venv's site-packages), and python314._pth, which fixes the module path to these folders
                    only (no PYTHONPATH, no user site-packages, no current folder)
   app\hwblackbox\   the program
   app\lib\         LibreHardwareMonitorLib and its dependencies (from lib\)
@@ -29,9 +29,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKIP_LIB = {"site-packages", "test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "pydoc_data",
             "__pycache__", "turtle.py"}
 SKIP_DLLS = {"_tkinter.pyd", "tcl86t.dll", "tk86t.dll"}
-RUNTIME_FILES = ("python.exe", "pythonw.exe", "python3.dll", "python312.dll", "vcruntime140.dll", "vcruntime140_1.dll",
-                 "LICENSE.txt")
-PTH = "python312.zip\n.\nDLLs\nLib\nLib\\site-packages\n..\\app\nimport site\n"
+# The Python a release is built with, and ships. Until 1.4.0 it was 3.12, but python.org has made no Windows build of
+# 3.12 since 3.12.10, so its later security fixes never reached the release; 3.14's Windows builds have them.
+PY = (3, 14)
+PY_TAG = "%d%d" % PY
+RUNTIME_FILES = ("python.exe", "pythonw.exe", "python3.dll", "python%s.dll" % PY_TAG, "vcruntime140.dll",
+                 "vcruntime140_1.dll", "LICENSE.txt")
+# The module path, and only it. No "import site" (until 1.4.0 there was): with it, Python also adds the user's own
+# site-packages (%APPDATA%\Python\Python314\site-packages), whatever the ._pth says, and runs the .pth files there, so
+# the session agent, run as the signed-in user, would load what that user had installed with pip for the same Python.
+# (As 3.12 it was on too, with no Python312 folder there to load. The service, as SYSTEM, has a profile only admins can
+# write to.) What site did for the shipped packages is pywin32.pth: its two folders are below, and its setup line in
+# hwblackbox\__init__.py.
+PTH = ("python%s.zip\n.\nDLLs\nLib\nLib\\site-packages\n..\\app\nLib\\site-packages\\win32\n"
+       "Lib\\site-packages\\win32\\lib\n" % PY_TAG)
 NEEDED = ("pythonnet", "clr_loader", "cffi", "pycparser", "psutil", "win32", "win32com", "pywin32_system32",
           "pynvml.py", "pywin32.pth")
 # The packages the program uses, at the versions it's tested with (requirements.txt says the same): the build stops if
@@ -41,7 +52,8 @@ NEEDED = ("pythonnet", "clr_loader", "cffi", "pycparser", "psutil", "win32", "wi
 PINS = {"pythonnet": "3.1.0", "clr_loader": "0.3.1", "cffi": "2.0.0", "pycparser": "3.0", "psutil": "7.2.2",
         "pywin32": "312", "nvidia-ml-py": "13.610.43"}
 SITE_ALLOW = ("pythonnet", "pythonnet-*.dist-info", "clr.py", "clr_loader", "clr_loader-*.dist-info", "cffi",
-              "cffi-*.dist-info", "_cffi_backend.cp312-win_amd64.pyd", "pycparser", "pycparser-*.dist-info", "psutil",
+              "cffi-*.dist-info", "_cffi_backend.cp%s-win_amd64.pyd" % PY_TAG, "pycparser", "pycparser-*.dist-info",
+              "psutil",
               "psutil-*.dist-info", "win32", "win32com", "pywin32_system32", "pythoncom.py", "pywin32.pth",
               "pywin32.version.txt", "pywin32-*.dist-info", "pynvml.py", "nvidia_ml_py-*.dist-info")
 # lib\: LibreHardwareMonitorLib 0.9.6 (the NuGet package LibreHardwareMonitorLib) and the .NET libraries it needs, as
@@ -135,8 +147,8 @@ def main():
     out = os.path.abspath(args.out)
     base = sys.base_prefix
     site = os.path.join(sys.prefix, "Lib", "site-packages")
-    if sys.version_info[:2] != (3, 12):
-        sys.exit("build with Python 3.12 (python312._pth and the packages' binaries are for 3.12)")
+    if sys.version_info[:2] != PY:
+        sys.exit("build with Python %d.%d (python%s._pth and the packages' binaries are for it)" % (PY + (PY_TAG,)))
     if sys.prefix == base:
         sys.exit("run this with the project's venv (.venv\\Scripts\\python.exe): its site-packages are what's shipped")
     missing = [n for n in NEEDED if not os.path.exists(os.path.join(site, n))]
@@ -185,7 +197,7 @@ def main():
     gen = os.path.join(py, "Lib", "site-packages", "win32com", "gen_py")
     os.makedirs(gen, exist_ok=True)
     open(os.path.join(gen, "__init__.py"), "w").close()
-    with open(os.path.join(py, "python312._pth"), "w", encoding="ascii") as f:
+    with open(os.path.join(py, "python%s._pth" % PY_TAG), "w", encoding="ascii") as f:
         f.write(PTH)
     copytree(os.path.join(ROOT, "hwblackbox"), os.path.join(out, "app", "hwblackbox"), {"__pycache__"})
     copytree(os.path.join(ROOT, "lib"), os.path.join(out, "app", "lib"))
@@ -201,12 +213,17 @@ def main():
     # Files after every install). The flip side: an edit to a .py in a built folder doesn't take; build again.
     subprocess.run([exe, "-m", "compileall", "-q", "-j", "0", "--invalidation-mode", "unchecked-hash",
                     os.path.join(py, "Lib"), os.path.join(out, "app")], check=True)
-    # does it run on its own? (the module path comes only from python312._pth)
-    probe = subprocess.run([exe, "-c", "import sys, hwblackbox, hwblackbox.service, hwblackbox.agent, "
+    # does it run on its own? (the module path comes only from python314._pth: every folder on it is in the build, and
+    # the site module, which would add the user's own site-packages, isn't run)
+    probe = subprocess.run([exe, "-c", "import os, sys, hwblackbox, hwblackbox.service, hwblackbox.agent, "
                             "hwblackbox.dashboard.server, hwblackbox.drives, hwblackbox.notify, win32api, win32evtlog, "
-                            "win32com.client, win32security, win32file, win32gui, win32service, clr_loader, psutil, "
-                            "pynvml; from hwblackbox import agents; assert agents.com_cache_ok(), 'COM cache outside'; "
-                            "print(hwblackbox.VERSION, sys.flags.isolated, sys.path)"],
+                            "win32com.client, win32security, win32file, win32gui, win32service, pythoncom, "
+                            "pywintypes, clr_loader, psutil, pynvml; from hwblackbox import agents; "
+                            "assert agents.com_cache_ok(), 'COM cache outside'; "
+                            "assert sys.flags.no_site, 'the site module ran'; "
+                            "out = [p for p in sys.path if not os.path.abspath(p).lower().startswith(%r)]; "
+                            "assert not out, 'outside the build: %%s' %% out; "
+                            "print(hwblackbox.VERSION, sys.flags.isolated, sys.path)" % (out.lower() + os.sep)],
                            capture_output=True, text=True, env={k: v for k, v in os.environ.items()
                                                                   if not k.startswith("PYTHON")})
     if probe.returncode:

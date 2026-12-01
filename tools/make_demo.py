@@ -251,7 +251,7 @@ def main():
         svc.add(at + dt.timedelta(seconds=9), "winevent", **winevent(at, "Microsoft-Windows-Kernel-General", 12,
                                                                        inserts=["10", "0", "26100"], app=None),
                 backfill=True)
-        svc.add(at + dt.timedelta(seconds=9), "startup", pid=3180, version=VERSION, python="3.12.10", user="SYSTEM",
+        svc.add(at + dt.timedelta(seconds=9), "startup", pid=3180, version=VERSION, python="3.14.10", user="SYSTEM",
                 system=True, admin=True, session=0, data_dir="C:\\ProgramData\\HWBlackbox", test=None,
                 previous_run={"last_record": None, "kind": prev_kind, "ended_cleanly": clean})
         svc.add(at + dt.timedelta(seconds=11), "sensors", event="open", lhm="ok", nvml="ok", sensors=74,
