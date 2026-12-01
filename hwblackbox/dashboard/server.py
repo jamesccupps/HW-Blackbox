@@ -1188,7 +1188,7 @@ def describe(rec, t, src="service", agent=None):
             text = "The clock was moved %s by %s" % ("forward" if moved > 0 else "back", fmt_secs(abs(moved)))
             level = "warn" if abs(moved) >= 60 else "info"
         else:
-            text = "The clock was changed"                   # (recorded before 1.3.1: how far isn't known)
+            text = "The clock was changed"                   # (recorded before 1.4.0: how far isn't known)
             level = "warn"
     elif k == "sensors":
         text = "Sensors open: %s sensors, LibreHardwareMonitor %s, NVML %s" % (rec.get("sensors"), rec.get("lhm"),

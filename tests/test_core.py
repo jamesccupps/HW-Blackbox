@@ -3185,8 +3185,8 @@ class NewIn130Test(TempData):
         self.assertRegex(text, r"(?s)if \(-not \(Swap-Program .*?Start-Agent.*?exit 1")
 
 
-class NewIn131Test(TempData):
-    """1.3.1: a laptop's records (its charger, its waking up, Windows' error reports filed again) and how far the clock
+class NewIn140RecordsTest(TempData):
+    """1.4.0: a laptop's records (its charger, its waking up, Windows' error reports filed again) and how far the clock
     moved. Each test fails on 1.3.0."""
 
     def bare_service(self):

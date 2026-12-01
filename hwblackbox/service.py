@@ -268,7 +268,7 @@ class Service:
 
     def woke_up(self):
         """The PC has just woken from sleep: Windows said so, or the supervisor's own pass came late. Every part's last
-        pass is then as old as the sleep, and on Python 3.12 time.monotonic() counts the sleep too: until 1.3.1 a
+        pass is then as old as the sleep, and on Python 3.12 time.monotonic() counts the sleep too: until 1.4.0 a
         laptop woken after days asleep wrote "the sensors part hasn't moved for 412594 s" each time. The parts and the
         session agents get their usual time from the wake before any of them counts as stuck or silent."""
         self.woke = time.monotonic()
@@ -363,7 +363,7 @@ class Service:
                 self.woke_up()
             if info == POWER_STATUS:
                 # Windows says this when the charger comes or goes, and also whenever the battery's charge changes:
-                # every few seconds on some laptops, which until 1.3.1 made 9 in 10 of their records "on battery or AC
+                # every few seconds on some laptops, which until 1.4.0 made 9 in 10 of their records "on battery or AC
                 # changed". Only the charger coming or going is kept.
                 plugged = self.on_ac()
                 if plugged is not None and plugged != self.plugged:
@@ -382,7 +382,7 @@ class Service:
         elif kind == "timechange":
             # info: how far the clock moved, in seconds (+ forward), from what Windows passes; None if not known.
             # Windows' time sync sets it right by a fraction of a second now and then, and can tell twice in a
-            # millisecond: until 1.3.1 each was a "the clock was changed" record that didn't say how far.
+            # millisecond: until 1.4.0 each was a "the clock was changed" record that didn't say how far.
             moved, t = info, time.monotonic()
             if moved is not None:
                 last = self.clock_last

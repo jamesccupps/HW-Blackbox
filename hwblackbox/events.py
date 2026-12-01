@@ -205,7 +205,7 @@ def wanted(rec):
 
 # A report that attaches a dump file of its own (a driver's LiveKernelEvent under LiveKernelReports\, a blue screen's
 # minidump) is filed again each time Windows tries to send it, until it goes: on one laptop ten reports, with dumps
-# from January on, made 90 records a day, each read on the page as a driver problem that day. Since 1.3.1 a report is
+# from January on, made 90 records a day, each read on the page as a driver problem that day. Since 1.4.0 a report is
 # recorded the first time only (SeenReports), and one whose dump is more than a day older than the report says so.
 DUMP_TIME = re.compile(r"-(\d{8})-(\d{4})\.dmp$", re.I)        # (WATCHDOG-20260105-1053.dmp)
 WER_TEMP = ("\\wer\\temp\\", "\\systemtemp\\", "\\appdata\\local\\temp\\")
