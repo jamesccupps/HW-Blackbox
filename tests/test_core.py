@@ -3185,6 +3185,159 @@ class NewIn130Test(TempData):
         self.assertRegex(text, r"(?s)if \(-not \(Swap-Program .*?Start-Agent.*?exit 1")
 
 
+class NewIn131Test(TempData):
+    """1.3.1: a laptop's records (its charger, its waking up, Windows' error reports filed again) and how far the clock
+    moved. Each test fails on 1.3.0."""
+
+    def bare_service(self):
+        """A Service with only what control(), thread_ages() and the supervisor use (no threads, no real parts)."""
+        from hwblackbox import service
+        from hwblackbox.agents import Agents
+        svc = service.Service.__new__(service.Service)
+        svc.jrnl = Recorder()
+        svc.agents = Agents(svc.jrnl, restart=False)
+        svc.beats, svc.sensors, svc.want_sensors, svc.deadman = {}, None, False, None
+        svc.stuck_noted, svc.woke, svc.plugged, svc.clock_last = set(), None, True, None
+        return svc
+
+    def test_only_the_charger_coming_or_going_is_recorded(self):
+        # (2026-12-01: a laptop wrote "on battery or AC changed" 9,058 times in a day, once every few seconds as its
+        # battery's charge changed: 9 in 10 of its records)
+        from unittest import mock
+        from hwblackbox import service
+        svc = self.bare_service()
+        state = {"plugged": True, "pct": 81.4}
+        battery = lambda: mock.Mock(power_plugged=state["plugged"], percent=state["pct"])    # noqa: E731
+        with mock.patch.object(service.psutil, "sensors_battery", battery):
+            for _ in range(50):
+                svc.control("power", service.POWER_STATUS)          # (the charge changing, still on the charger)
+            self.assertEqual(svc.jrnl.recs, [])
+            state["plugged"] = False
+            svc.control("power", service.POWER_STATUS)
+            svc.control("power", service.POWER_STATUS)
+            self.assertEqual(svc.jrnl.recs, [{"kind": "power", "event": "on battery", "battery_pct": 81}])
+            with mock.patch.object(service.psutil, "sensors_battery", lambda: None):   # (a reading that fails)
+                svc.control("power", service.POWER_STATUS)
+            svc.control("power", service.POWER_STATUS)              # (still on battery: no "plugged in" from that)
+            state["plugged"] = True
+            svc.control("power", service.POWER_STATUS)
+        self.assertEqual([r["event"] for r in svc.jrnl.recs], ["on battery", "plugged in"])
+        from hwblackbox.dashboard.server import describe
+        self.assertEqual(describe(svc.jrnl.recs[0], time.time())["text"], "The PC is on battery (battery 81 %)")
+
+    def test_a_long_sleep_is_not_a_stuck_part(self):
+        # (2026-11-23 and 11-30: the laptop woke after 2.7 and 4.8 days asleep and wrote "the sensors part hasn't
+        # moved for 412594 s": on Python 3.12 time.monotonic() counts the sleep)
+        from unittest import mock
+        from hwblackbox import service
+        svc = self.bare_service()
+        clock = [1000.0]
+        svc.beats = {"watcher": 995.0}
+
+        class Stop:
+            n = 0
+
+            def wait(self, seconds):
+                Stop.n += 1
+                clock[0] += 400000.0 if Stop.n == 1 else 5.0      # (the first wait spans the sleep)
+                return Stop.n > 1
+
+        svc.stop = Stop()
+        with mock.patch.object(service.time, "monotonic", lambda: clock[0]):
+            svc._supervise()
+            ages = svc.thread_ages()
+        self.assertEqual(svc.jrnl.recs, [])
+        self.assertLessEqual(ages["watcher"], 5.0)                  # (from the wake, not from before the sleep)
+        self.assertGreater(svc.agents.woke_at, time.time() - 60)
+        # Windows saying it woke does the same; a part that's really stuck after that still counts
+        svc = self.bare_service()
+        svc.beats = {"watcher": time.monotonic() - 3600}
+        svc.control("power", 0x12)
+        self.assertLess(svc.thread_ages()["watcher"], 5)
+        svc.woke -= 120
+        self.assertGreater(svc.thread_ages()["watcher"], svc.STUCK["watcher"])
+        self.assertEqual(svc.jrnl.recs, [{"kind": "power", "event": "woke up"}])
+
+    def test_no_agent_restart_just_after_a_wake(self):
+        from hwblackbox.agents import Agents
+        jr = Recorder()
+        ag = Agents(jr, restart=True)
+        now = time.time()
+        ag.first_seen[1] = now - 3 * 86400
+        ag.woke_at = now - 10
+        ag.maybe_restart(1, "alice", "stale", 400000, now)     # (would look for its processes and restart it)
+        self.assertEqual((jr.recs, ag.last_restart), ([], {}))
+
+    def test_how_far_the_clock_moved(self):
+        import ctypes
+        from hwblackbox import winservice
+        svc = self.bare_service()
+        svc.control("timechange", 0.31)                  # (Windows' time sync: too small to matter)
+        svc.control("timechange", -125.5)
+        svc.control("timechange", -125.5)                # (the same change told twice in a millisecond)
+        svc.control("timechange", None)                  # (not known)
+        self.assertEqual(svc.jrnl.recs, [{"kind": "clock", "event": "the clock was changed", "moved_s": -125.5},
+                                         {"kind": "clock", "event": "the clock was changed", "moved_s": None}])
+        from hwblackbox.dashboard.server import describe
+        d = describe(svc.jrnl.recs[0], time.time())
+        self.assertEqual((d["text"], d["level"]), ("The clock was moved back by 2 min 05 s", "warn"))
+        d = describe({"kind": "clock", "event": "the clock was changed", "moved_s": 2.5}, time.time())
+        self.assertEqual((d["text"], d["level"]), ("The clock was moved forward by 2.5 s", "info"))
+        self.assertEqual(describe({"kind": "clock", "event": "the clock was changed"}, time.time())["text"],
+                         "The clock was changed")
+        # what the service manager passes: SERVICE_TIMECHANGE_INFO, the new time then the old (FILETIMEs, 100 ns)
+        got = []
+        host = winservice.ServiceHost("x", type("App", (), {"control": lambda self, k, i: got.append((k, i))})())
+        info = (ctypes.c_int64 * 2)(133_000_000_000_000_000 + 90 * 10_000_000, 133_000_000_000_000_000)
+        host._handler_ex(winservice.CONTROL_TIMECHANGE, 0, ctypes.addressof(info), None)
+        host._handler_ex(winservice.CONTROL_TIMECHANGE, 0, None, None)
+        self.assertEqual(got, [("timechange", 90.0), ("timechange", None)])
+
+    def test_an_error_report_filed_again_is_recorded_once(self):
+        # (2026-12-01: ten driver reports, their dumps from January to November, filed 9 times each that day)
+        from hwblackbox import events, watcher
+        dmp = "\r\n\\\\?\\C:\\WINDOWS\\LiveKernelReports\\WATCHDOG\\WATCHDOG-20260105-1053.dmp\r\n" \
+              "\\\\?\\C:\\WINDOWS\\SystemTemp\\WER-1721899890-0.sysdata.xml\r\n"
+
+        def report(at, files=dmp, name="LiveKernelEvent"):
+            return {"log": "Application", "source": "Windows Error Reporting", "id": 1001, "at": at,
+                    "inserts": ["", "0", name, "Not available", "0", "141", "a", "b", "0", "c", "10_0_26200", "0_0",
+                                "256_1", "", "", files], "level": "information"}
+        key, when = events.wer_dump(report("2026-12-01T03:47:32-05:00"))
+        self.assertEqual(when, dt.datetime(2026, 1, 5, 10, 53))
+        self.assertIn("watchdog-20260105-1053.dmp", key)
+        self.assertIsNone(events.wer_dump(report("x", files="\r\nC:\\ProgramData\\Microsoft\\Windows\\WER\\Temp\\"
+                                                            "WER123.tmp.mdmp\r\n", name="APPCRASH")))
+        self.assertIsNone(events.wer_dump({"source": "Application Error", "inserts": []}))
+        self.assertEqual(events.old_report(report("2026-12-01T03:47:32-05:00"), when), "2026-01-05 10:53")
+        self.assertIsNone(events.old_report(report("2026-01-05T11:00:02-05:00"), when))     # (a fresh one)
+
+        class FakeAgents:
+            def taskbar_pids(self):
+                return set()
+        jr = Recorder()
+        w = watcher.Watcher(jr, {"watch": []}, None, FakeAgents())
+        queue = [report("2026-12-01T03:47:32-05:00"), report("2026-12-01T06:12:40-05:00"),
+                 report("2026-12-01T09:30:01-05:00", files=dmp.replace("20260105-1053", "20261201-0929"))]
+        w.events.new_records = lambda: [queue.pop(0)] if queue else []
+        for _ in range(3):
+            w.check_events()
+        got = [r for r in jr.recs if r["kind"] == "winevent"]
+        self.assertEqual([r.get("report_from") for r in got], ["2026-01-05 10:53", None])
+        # kept over a restart: a new service doesn't record it again
+        w2 = watcher.Watcher(Recorder(), {"watch": []}, None, FakeAgents())
+        self.assertTrue(w2.reports_seen.again(key))
+        from hwblackbox.dashboard.server import describe
+        d = describe(dict(got[0], t=time.time()), time.time())
+        self.assertEqual(d["level"], "info")
+        self.assertIn("an old report sent again, from 2026-01-05 10:53", d["text"])
+        # one not filed again for half a year is forgotten
+        seen = events.SeenReports(os.path.join(self.dir, "seen.json"))
+        self.assertFalse(seen.again("a", now=1_000_000.0))
+        self.assertTrue(seen.again("a", now=1_000_000.0 + 86400))
+        self.assertFalse(seen.again("a", now=1_000_000.0 + 86400 + events.SeenReports.KEEP + 1))
+
+
 def parse_epoch(text):
     from hwblackbox.util import parse_iso
     return round(parse_iso(text), 3)

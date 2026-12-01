@@ -4,6 +4,7 @@ error reports (WHEA) and the drives' errors (bad blocks, retries, controller res
 import datetime as dt
 import os
 import re
+import time
 
 import pywintypes
 import win32evtlog
@@ -200,6 +201,74 @@ def wanted(rec):
     ins = rec.get("inserts") or []
     name = ins[2] if len(ins) > 2 else ""
     return name in WER_KEEP or name.startswith(WER_KEEP_PREFIX)
+
+
+# A report that attaches a dump file of its own (a driver's LiveKernelEvent under LiveKernelReports\, a blue screen's
+# minidump) is filed again each time Windows tries to send it, until it goes: on one laptop ten reports, with dumps
+# from January on, made 90 records a day, each read on the page as a driver problem that day. Since 1.3.1 a report is
+# recorded the first time only (SeenReports), and one whose dump is more than a day older than the report says so.
+DUMP_TIME = re.compile(r"-(\d{8})-(\d{4})\.dmp$", re.I)        # (WATCHDOG-20260105-1053.dmp)
+WER_TEMP = ("\\wer\\temp\\", "\\systemtemp\\", "\\appdata\\local\\temp\\")
+
+
+def wer_dump(rec):
+    """(the report's key, the time in its dump's name or None) for a Windows Error Reporting record that attaches a
+    dump file of its own, outside Windows' temp folders (whose files are new each time); None for any other."""
+    if rec.get("source") != "Windows Error Reporting":
+        return None
+    ins = rec.get("inserts") or []
+    if len(ins) < 16:
+        return None
+    for line in str(ins[15]).splitlines():          # (the attached files, one a line)
+        path = line.strip()
+        low = path.lower()
+        if low.endswith(".dmp") and not any(t in low for t in WER_TEMP):
+            m, when = DUMP_TIME.search(path), None
+            if m:
+                try:
+                    when = dt.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M")
+                except ValueError:
+                    pass
+            return "%s|%s" % (ins[2], low), when
+    return None
+
+
+def old_report(rec, when):
+    """"2026-01-05 10:53" when the dump (its time: when) is more than a day older than the report; else None."""
+    try:
+        at = dt.datetime.strptime(str(rec.get("at"))[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+    return when.strftime("%Y-%m-%d %H:%M") if when and (at - when).total_seconds() > 86400 else None
+
+
+class SeenReports:
+    """The reports already recorded (wer_dump's keys), kept in a file over restarts: key -> when last filed. One not
+    filed again for KEEP seconds is forgotten (and recorded again if it ever comes back)."""
+    KEEP = 180 * 86400
+    MAX = 1000
+
+    def __init__(self, path):
+        self.path = path
+        d = read_json(path)
+        self.seen = {k: v for k, v in d.items() if isinstance(k, str) and isinstance(v, (int, float))} \
+            if isinstance(d, dict) else {}
+
+    def again(self, key, now=None):
+        """True when this report was recorded before. Either way it's noted as filed now (saved when it's new, or
+        when the note was more than a day old)."""
+        now = time.time() if now is None else now
+        before = self.seen.get(key)
+        self.seen[key] = now
+        if before is None or now - before > 86400:
+            cut = now - self.KEEP
+            keep = sorted(((t, k) for k, t in self.seen.items() if t >= cut), reverse=True)[:self.MAX]
+            self.seen = {k: t for t, k in keep}
+            try:
+                write_json(self.path, self.seen)
+            except OSError:
+                pass
+        return before is not None and now - before <= self.KEEP
 
 
 # The hardware's own error reports (WHEA-Logger): which part each record is about, by its event ID (the provider's own

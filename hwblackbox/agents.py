@@ -289,6 +289,7 @@ class Agents:
         self.folders = folders             # (the real service makes each signed-in user's folder)
         self.first_seen = {}               # session id -> when this service first saw it signed in
         self.last_restart = {}             # session id -> time
+        self.woke_at = 0.0                 # when the PC last woke from sleep (the service sets it): see maybe_restart
         self.view = []                     # [{session, user, state, agent, age, ...}], refreshed every 30 s
         self.heartbeats = {}               # session id -> the agent's last heartbeat
         self.last_beat = {}                # session id -> when that heartbeat was written (agent.json's time)
@@ -360,6 +361,8 @@ class Agents:
     def maybe_restart(self, sid, user, state, age, now):
         if now - self.first_seen.get(sid, now) < GRACE or now - self.last_restart.get(sid, 0) < RETRY:
             return
+        if now - self.woke_at < STALE:
+            return             # (the PC has just woken: every heartbeat is as old as the sleep until its agent writes)
         procs = agent_procs(sid)
         if any(now - (p.info.get("create_time") or 0) < 90 for p in procs):
             return                                          # (one has just started: give it time)

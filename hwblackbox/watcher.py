@@ -23,8 +23,8 @@ import win32process
 
 from . import paths, winapi
 from .programs import ProgramLog
-from .events import (DRIVE_QUERY, WHEA, WHEA_QUERY, EventReader, describe_1074, drive_note, event_app, hardware_note,
-                     newest_event, wanted)
+from .events import (DRIVE_QUERY, WHEA, WHEA_QUERY, EventReader, SeenReports, describe_1074, drive_note, event_app,
+                     hardware_note, newest_event, old_report, wanted, wer_dump)
 from .util import fmt_dur, local_text, now_iso, safe_name
 
 SYNCHRONIZE = 0x00100000
@@ -106,6 +106,7 @@ class Watcher:
         self.snapshot = {}                                  # the last process snapshot
         self.users = {}                                     # session -> user
         self.events = EventReader(paths.P.eventpos)
+        self.reports_seen = SeenReports(paths.P.reports_seen)    # (Windows' error reports already recorded)
         self.last_incident = {}
         self.reports = collections.deque()                  # when the app reports of the last hour were written
         self.capped_at = 0
@@ -346,6 +347,13 @@ class Watcher:
         for rec in self.events.new_records():
             if not wanted(rec):
                 continue
+            dump = wer_dump(rec)
+            if dump:
+                if self.reports_seen.again(dump[0]):
+                    continue                 # (Windows filing a report again as it tries to send it: recorded already)
+                was = old_report(rec, dump[1])
+                if was:
+                    rec["report_from"] = was
             app, crash = event_app(rec)
             rec["app"] = app
             ins = rec.get("inserts") or []

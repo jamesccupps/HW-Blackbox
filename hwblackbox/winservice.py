@@ -6,6 +6,7 @@ stopped, or False at once when this process wasn't started by the service manage
   app.run(host)            on the service's own thread: start, call host.running(), return once host.stop is set
   app.control(kind, info)  from the manager, quickly: "stop", "preshutdown" (Windows is shutting down: the last
                            moment to write anything), "session" ((event, session id)), "power" (event), "timechange"
+                           (how far the clock moved, in seconds, or None)
 """
 import ctypes
 import threading
@@ -129,7 +130,13 @@ class ServiceHost:
                 self.app.control("power", event_type)
                 return NO_ERROR
             if control == CONTROL_TIMECHANGE:
-                self.app.control("timechange", None)
+                # (SERVICE_TIMECHANGE_INFO: liNewTime @0, liOldTime @8, FILETIMEs in 100 ns: how far it moved)
+                moved = None
+                if event_data:
+                    new = ctypes.c_int64.from_address(event_data).value
+                    old = ctypes.c_int64.from_address(event_data + 8).value
+                    moved = (new - old) / 1e7
+                self.app.control("timechange", moved)
                 return NO_ERROR
             return ERROR_CALL_NOT_IMPLEMENTED
         except BaseException:

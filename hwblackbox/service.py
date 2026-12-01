@@ -44,8 +44,9 @@ CRASH_LOG_KEEP = 256 << 10
 WTS_EVENTS = {1: "console connect", 2: "console disconnect", 3: "remote connect", 4: "remote disconnect",
               5: "sign-in", 6: "sign-out", 7: "lock", 8: "unlock", 9: "remote control", 10: "session created",
               11: "session ended"}
-POWER_EVENTS = {4: "going to sleep", 7: "woke up (by someone)", 0x12: "woke up", 0xA: "on battery or AC changed",
-                0x9: "battery low"}
+POWER_EVENTS = {4: "going to sleep", 7: "woke up (by someone)", 0x12: "woke up", 0x9: "battery low"}
+POWER_STATUS = 0xA       # (the charger came or went, or only the battery's charge changed: see control)
+WOKE = (7, 0x12)
 MUTEX = "Global\\HWBlackboxService"
 
 
@@ -57,6 +58,8 @@ def update_restart_pending():
 class Service:
     STUCK = {"sensors": 60, "rails": 30, "watcher": 60}     # seconds without a pass before a part counts as stuck
     DEADMAN_S = 180
+    LATE_S = 30              # the supervisor's own pass (every 5 s) this late: the PC slept, or this process held still
+    CLOCK_MIN_S = 1.0        # a clock change smaller than this isn't recorded (Windows' time sync setting it right)
 
     def __init__(self, test=False, sensors=True):
         self.test = test
@@ -86,6 +89,9 @@ class Service:
         self.host = None
         self.stuck_noted = set()
         self.last_status = None
+        self.woke = None                     # time.monotonic() when the PC last woke from sleep (see woke_up)
+        self.plugged = self.on_ac()          # a laptop on its charger (True) or its battery (False); None: no battery
+        self.clock_last = None               # the last clock change recorded: (time.monotonic(), seconds moved)
 
     # the service's life ------------------------------------------------------------------------------------------
 
@@ -228,7 +234,12 @@ class Service:
             self.stop.wait(max(0.0, wait))
 
     def _supervise(self):
+        last = time.monotonic()
         while not self.stop.wait(5):
+            now = time.monotonic()
+            if now - last > self.LATE_S:
+                self.woke_up()            # (nothing in this process could pass meanwhile: no part is to blame)
+            last = now
             stuck = [n for n, a in self.thread_ages().items() if a is not None and a > self.STUCK.get(n, 120)]
             for n in stuck:
                 if n not in self.stuck_noted:
@@ -251,8 +262,30 @@ class Service:
         if not self.want_sensors:
             out.pop("sensors")
         for k in out:
-            out[k] = now - beats[k] if k in beats else None
+            # (a pass from before the PC slept counts from the wake: each part gets its usual time from then)
+            out[k] = now - max(beats[k], self.woke or 0.0) if k in beats else None
         return out
+
+    def woke_up(self):
+        """The PC has just woken from sleep: Windows said so, or the supervisor's own pass came late. Every part's last
+        pass is then as old as the sleep, and on Python 3.12 time.monotonic() counts the sleep too: until 1.3.1 a
+        laptop woken after days asleep wrote "the sensors part hasn't moved for 412594 s" each time. The parts and the
+        session agents get their usual time from the wake before any of them counts as stuck or silent."""
+        self.woke = time.monotonic()
+        self.agents.woke_at = time.time()
+
+    def since_wake(self):
+        """Seconds since the PC last woke from sleep (as this service saw it), or None."""
+        return None if self.woke is None else time.monotonic() - self.woke
+
+    @staticmethod
+    def on_ac():
+        """On the charger (True), on the battery (False), or no battery / not known (None)."""
+        try:
+            b = psutil.sensors_battery()
+        except Exception:
+            return None
+        return None if b is None else b.power_plugged
 
     def refresh_status(self, push):
         if self.ups:
@@ -326,11 +359,38 @@ class Service:
             elif event == 6:
                 self.watcher.signed_out[sid] = time.time()       # (its apps ending now are expected)
         elif kind == "power":
+            if info in WOKE:
+                self.woke_up()
+            if info == POWER_STATUS:
+                # Windows says this when the charger comes or goes, and also whenever the battery's charge changes:
+                # every few seconds on some laptops, which until 1.3.1 made 9 in 10 of their records "on battery or AC
+                # changed". Only the charger coming or going is kept.
+                plugged = self.on_ac()
+                if plugged is not None and plugged != self.plugged:
+                    rec = {"event": "plugged in" if plugged else "on battery"}
+                    try:
+                        rec["battery_pct"] = round(psutil.sensors_battery().percent)
+                    except Exception:
+                        pass
+                    self.jrnl.write("power", rec)
+                if plugged is not None:
+                    self.plugged = plugged
+                return
             what = POWER_EVENTS.get(info)
             if what:
                 self.jrnl.write("power", {"event": what})
         elif kind == "timechange":
-            self.jrnl.write("clock", {"event": "the clock was changed"})
+            # info: how far the clock moved, in seconds (+ forward), from what Windows passes; None if not known.
+            # Windows' time sync sets it right by a fraction of a second now and then, and can tell twice in a
+            # millisecond: until 1.3.1 each was a "the clock was changed" record that didn't say how far.
+            moved, t = info, time.monotonic()
+            if moved is not None:
+                last = self.clock_last
+                if abs(moved) < self.CLOCK_MIN_S or (last and t - last[0] < 5 and abs(last[1] - moved) < 0.5):
+                    return
+                self.clock_last = (t, moved)
+            self.jrnl.write("clock", {"event": "the clock was changed",
+                                      "moved_s": None if moved is None else round(moved, 3)})
 
     def shutdown(self):
         self.stop.set()

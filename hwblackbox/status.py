@@ -139,6 +139,9 @@ def build(svc):
         if age is None and sens.get("last_sample"):           # (no row written yet by this run: the row's own time)
             last = parse_iso(sens["last_sample"])
             age = now - last if last else None
+        woke = svc.since_wake() if hasattr(svc, "since_wake") else None
+        if age is not None and woke is not None and woke < age:
+            age = woke              # (the PC has just woken from sleep: the lane gets its usual minute from then)
         a["sensors"] = "logging" if age is not None and age < 60 else "not logging"
         if a["sensors"] != "logging":
             problems.append("The sensors aren't logging" + ("" if age is None else " (last sample %d min ago)"

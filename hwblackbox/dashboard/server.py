@@ -1109,6 +1109,10 @@ def describe(rec, t, src="service", agent=None):
             text = "Windows Error Reporting, %s: %s" % (rec.get("app") or "?",
                                                          "%s (%s)" % (meaning, name) if meaning else name)
             level = "warn"
+            if rec.get("report_from"):
+                # (an old report Windows filed again as it tried to send it: not something that happened today)
+                text += "; an old report sent again, from %s" % rec["report_from"]
+                level = "info"
         elif s == "Service Control Manager":
             text = "The %s service ended unexpectedly" % (ins[0] if ins else "?")
             level = "warn"
@@ -1135,6 +1139,8 @@ def describe(rec, t, src="service", agent=None):
         level = "warn"
     elif k == "power":
         text = "The PC is %s" % rec.get("event")
+        if isinstance(rec.get("battery_pct"), (int, float)):
+            text += " (battery %d %%)" % rec["battery_pct"]
     elif k == "session":
         text = "Session %s: %s%s" % (rec.get("session", "?"), rec.get("event"),
                                      " (%s)" % rec["user"] if rec.get("user") else "")
@@ -1176,8 +1182,14 @@ def describe(rec, t, src="service", agent=None):
                                                                rec.get("why"))
         level = "warn"
     elif k == "clock":
-        text = "The clock was changed"
-        level = "warn"
+        moved = rec.get("moved_s")
+        if isinstance(moved, (int, float)) and not isinstance(moved, bool) and moved:
+            from ..ups import fmt_secs
+            text = "The clock was moved %s by %s" % ("forward" if moved > 0 else "back", fmt_secs(abs(moved)))
+            level = "warn" if abs(moved) >= 60 else "info"
+        else:
+            text = "The clock was changed"                   # (recorded before 1.3.1: how far isn't known)
+            level = "warn"
     elif k == "sensors":
         text = "Sensors open: %s sensors, LibreHardwareMonitor %s, NVML %s" % (rec.get("sensors"), rec.get("lhm"),
                                                                               rec.get("nvml"))
