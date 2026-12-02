@@ -3172,7 +3172,7 @@ class NewIn130Test(TempData):
         self.assertIsNone(diagnose.check_ups(diagnose.Inputs({"now": now, "status": {}, "records": []})))
         with open(server.PAGE, encoding="utf-8") as fh:
             page = fh.read()
-        self.assertIn("function upsCard(u)", page)
+        self.assertIn("function upsCard(u, w)", page)                   # (1.5.0: w, the wall voltage's day)
         self.assertIn('"UPS: " + p.ups', page)
 
     def test_the_installer_waits_for_an_antivirus(self):
@@ -3378,6 +3378,246 @@ class NewIn140Test(unittest.TestCase):
                           "Lib\\site-packages\\win32\\lib"])
         self.assertRegex(self.text("hwblackbox", "__init__.py"), r"try:\s+import pywin32_bootstrap.*\s+except ImportError")
         self.assertIn("assert sys.flags.no_site", self.text("tools", "build.py"))
+
+
+class NewIn150Test(TempData):
+    """1.5.0: the wall voltage, as the UPS measures it (spells outside its range as records, a summary of each day, the
+    dips on the chart, a Diagnose check), and the UPS's runtime at a full charge against its best."""
+    NOW = 1764600000.0
+
+    def setUp(self):
+        super().setUp()
+        from hwblackbox.dashboard import server
+        server._cache.clear()
+        server.UPS_CACHE.files.clear()
+
+    def watch(self):
+        import threading
+        from hwblackbox import ups
+        dev, rec, now = FakeUps(), Recorder(), [self.NOW]
+        w = ups.UpsWatch(rec, 30, finder=lambda: dev, clock=lambda: now[0])
+        self.addCleanup(w.logger.close)
+        w._connect(threading.Event())
+        return w, dev, rec, now
+
+    def write_ups_log(self, volts, start, step=5.0, on_battery=None):
+        """A UPS log for the day of `start`: a row every `step` seconds with these input voltages."""
+        from hwblackbox import ups
+        from hwblackbox.util import iso_at
+        name = "ups_%s.csv" % time.strftime("%Y%m%d", time.localtime(start))
+        with open(os.path.join(paths.P.logs, name), "w", encoding="utf-8", newline="") as f:
+            f.write(",".join(ups.COLUMNS) + "\n")
+            for i, v in enumerate(volts):
+                b = on_battery[i] if on_battery else 0
+                f.write("%s,%d,%s,%s,20,200,100,30,26.4,\n" % (iso_at(start + i * step, ms=True), b, v, v))
+
+    def test_the_range_and_a_summary(self):
+        from hwblackbox import ups
+        self.assertEqual(ups.wall_range(120), (110.0, 127.0))
+        self.assertEqual(ups.wall_range(None, 231.0), (207.0, 253.0))           # (no nominal: from a reading)
+        self.assertEqual(ups.wall_range(100), (91.7, 105.8))
+        self.assertIsNone(ups.wall_range(None, None))
+        t = [i * 5.0 for i in range(14)]
+        v = [120, 121, 114, 113, 120, 120, 128, 120, 0, 120, 109, 120, 120, 119]
+        batt = [0] * 8 + [1] + [0] * 5                                             # (on battery: left out)
+        s = ups.wall_summary(t, v, batt)
+        self.assertEqual((s["n"], s["median"], s["lowest"], s["highest"]), (13, 120.0, [109.0, 50.0], [128.0, 30.0]))
+        self.assertEqual(s["dips"], [[10.0, 15.0, 2, 113.0, 114.0], [50.0, 50.0, 1, 109.0, 109.0]])
+        self.assertEqual(s["rises"], [[30.0, 30.0, 1, 128.0, 128.0]])
+        self.assertEqual(s["outside"], [[30.0, 30.0, 1, 128.0, 128.0], [50.0, 50.0, 1, 109.0, 109.0]])
+        # a gap (the PC off) splits a run; nothing to go on is None
+        s = ups.wall_summary([0, 5, 500, 505], [113, 113, 113, 113], nominal=120)
+        self.assertEqual(s["outside"], [])
+        self.assertEqual(len(ups.wall_summary([0, 5, 10, 15, 515, 520, 525], [120, 120, 113, 113, 113, 120, 120])["dips"]),
+                         2)
+        self.assertIsNone(ups.wall_summary([0, 5], [0.0, None]))
+
+    def test_a_spell_outside_the_range_is_recorded(self):
+        from hwblackbox import ups
+        w, dev, rec, now = self.watch()
+        events = lambda: [r["event"] for r in rec.recs if r["event"].startswith("wall")]   # noqa: E731
+        for v in (108.0, 109.0, 110.0):                    # (110 is inside, but a spell ends 1 V in: 111)
+            dev.v[("input", "Voltage")] = v
+            now[0] += 1
+            w.poll()
+        self.assertEqual(events(), ["wall voltage low"])
+        low = [r for r in rec.recs if r["event"] == "wall voltage low"][0]
+        self.assertEqual((low["input_v"], low["range_v"]), (108.0, [110.0, 127.0]))
+        self.assertEqual(w.view()["wall_spell"]["kind"], "low")
+        self.assertEqual(w.view()["wall_range"], (110.0, 127.0))
+        dev.v[("input", "Voltage")] = 111.0
+        now[0] += 1
+        w.poll()
+        end = rec.recs[-1]
+        self.assertEqual((end["event"], end["was"], end["lowest_v"], end["for_s"]), ("wall voltage normal", "low",
+                                                                                     108.0, 3.0))
+        self.assertIsNone(w.view()["wall_spell"])
+        # high, then the wall power goes: the switch ends the spell, and its 0 V isn't a spell of its own
+        dev.v[("input", "Voltage")] = 129.0
+        now[0] += 1
+        w.poll()
+        dev.v.update(ACPresent=False, Discharging=True)
+        dev.v[("input", "Voltage")] = 0.0
+        now[0] += 1
+        w.poll()
+        self.assertEqual(events()[-2:], ["wall voltage high", "wall voltage normal"])
+        self.assertEqual([r["event"] for r in rec.recs[-2:]], ["on battery", "wall voltage normal"])
+        self.assertEqual((rec.recs[-1]["then"], rec.recs[-1]["highest_v"]), ("on battery", 129.0))
+        self.assertIsNone(w.wall)
+        dev.v.update(ACPresent=True, Discharging=False)
+        dev.v[("input", "Voltage")] = 120.0
+        now[0] += 1
+        w.poll()
+        self.assertEqual(events()[-1], "wall voltage normal")               # (no new spell)
+        # the Events tab's lines
+        from hwblackbox.dashboard.server import describe_ups
+        self.assertEqual(describe_ups(dict(low, transfer_v=[103, 135])),
+                         ("The wall voltage dropped to 108 V (outside 110 to 127 V; the UPS switches to battery below "
+                          "103 V)", "warn"))
+        self.assertEqual(describe_ups(end), ("The wall voltage is back in range: it was low for 3 s, 108 V at its "
+                                             "lowest", "info"))
+        self.assertEqual(describe_ups({"event": "wall voltage normal", "was": "high", "for_s": 1.0, "highest_v": 129,
+                                       "then": "on battery"})[0],
+                         "The wall voltage was high for 1 s (129 V at its highest), then the UPS switched to battery")
+
+    def test_runtime_at_a_full_charge(self):
+        from hwblackbox import ups
+        day1 = self.NOW
+        log = ups.RuntimeLog(paths.P.ups_runtime, "X0")
+        full = {"on_battery": False, "charge_pct": 100, "load_w": 200, "runtime_min": 30.0}
+        for i in range(ups.RuntimeLog.MIN_N - 1):
+            log.add(full, day1 + i)
+        self.assertIsNone(log.view(200))                                        # (not a day's worth yet)
+        log.add(full, day1 + 200)
+        log.add(dict(full, charge_pct=99, runtime_min=10), day1 + 201)           # (not full: not counted)
+        log.add(dict(full, on_battery=True, runtime_min=10), day1 + 202)
+        v = log.view(210)
+        self.assertEqual((v["band_w"], v["pct"], v["now_day"] == v["best_day"]), ([200, 225], 100, True))
+        self.assertEqual(v["now_min"], round(30.0 * 200 / 210, 1))               # (as minutes at the load now)
+        day2 = day1 + 86400
+        for i in range(ups.RuntimeLog.MIN_N):
+            log.add(dict(full, runtime_min=24.0), day2 + i)
+        v = log.view(200)
+        self.assertEqual((v["now_min"], v["best_min"], v["pct"], v["days"]), (24.0, 30.0, 80, 2))
+        self.assertIsNone(log.view(500))                                        # (no day at that load)
+        log.save()
+        again = ups.RuntimeLog(paths.P.ups_runtime, "X0")
+        self.assertEqual(again.view(200), v)
+        self.assertIsNone(ups.RuntimeLog(paths.P.ups_runtime, "X1").view(200))   # (another UPS: from scratch)
+        # the watch counts its polls, and the status shows it
+        w, dev, rec, now = self.watch()
+        for _ in range(ups.RuntimeLog.MIN_N):
+            now[0] += ups.POLL_S
+            w.poll()
+        self.assertEqual(w.view()["runtime"]["band_w"], [200, 225])
+        self.assertEqual(w.view()["runtime"]["now_min"], 30.0)
+
+    def test_the_chart_gets_the_dips_times_and_the_records(self):
+        import json as _json
+        from hwblackbox.dashboard import server
+        from hwblackbox.util import iso_at
+        b = server.bucketed([0, 1, 2, 3], {"a": [5, 3, 7, 6], "b": [1, 1, 1, 1]}, 0, 4, 1, when=["a"])
+        self.assertEqual((b["series"]["a"]["min"], b["series"]["a"]["min_t"], b["series"]["a"]["max_t"]),
+                         ([3], [1.0], [2.0]))
+        self.assertNotIn("min_t", b["series"]["b"])
+        start = time.time() - 1800
+        volts = [120] * 100 + [112] + [120] * 100 + [121] * 50
+        self.write_ups_log(volts, start)
+        with open(os.path.join(paths.P.logs, "events_%s.jsonl" % time.strftime("%Y%m%d", time.localtime(start))),
+                  "w", encoding="utf-8") as f:
+            for i, ev in enumerate(("connected", "wall voltage low", "boost", "boost over")):
+                f.write(_json.dumps({"ts": iso_at(start + 100 + i), "kind": "ups", "event": ev, "input_v": 108,
+                                     "range_v": [110, 127]}) + "\n")
+        out = server.api_history({"cols": "ups:input_v,ups:output_v,ups:load_w", "hours": "1", "points": "60"})
+        self.assertEqual((out["cols"]["ups:input_v"]["chart"], out["cols"]["ups:input_v"]["dec"]), ("wall", 1))
+        self.assertNotIn("chart", out["cols"]["ups:load_w"])
+        s = out["series"]["ups:input_v"]
+        i = s["min"].index(112.0)
+        self.assertAlmostEqual(s["min_t"][i], start + 100 * 5, places=0)
+        self.assertNotIn("min_t", out["series"]["ups:load_w"])
+        w = out["wall"]
+        self.assertEqual((w["median"], w["lowest"][0], w["dips_n"], len(w["dips"])), (120.0, 112.0, 1, 1))
+        self.assertEqual([m["event"] for m in out["ups_marks"]], ["wall voltage low", "boost"])   # (not "connected")
+        self.assertIn("dropped to 108 V", out["ups_marks"][0]["text"])
+        # the Overview's card and Diagnose read the same log
+        with open(paths.P.status, "w", encoding="utf-8") as f:
+            _json.dump({"ups": {"nominal_input_v": 120}}, f)
+        day = server.ups_wall_day()
+        self.assertEqual((day["lowest"][0], day["dips_n"], day["range"]), (112.0, 1, (110.0, 127.0)))
+        days = server.ups_wall_days()
+        self.assertEqual(len(days), 7)
+        self.assertEqual(days[0]["n"], len(volts))
+        self.assertTrue(all(d is None for d in days[1:]))
+
+    def inputs(self, days, status=None, records=()):
+        return {"now": self.NOW, "status": {"ups": dict({"answering": True, "nominal_input_v": 120,
+                                                          "transfer_low_v": 96, "transfer_high_v": 140},
+                                                         **(status or {}))},
+                "ups_wall_days": days, "records": list(records)}
+
+    def day(self, volts):
+        from hwblackbox import ups
+        return ups.wall_summary([self.NOW - 80000 + i * 5 for i in range(len(volts))], volts, nominal=120)
+
+    def test_the_wall_voltage_check(self):
+        from hwblackbox import diagnose
+        normal = self.day([120] * 500 + [114] + [120] * 500 + [119] * 200)
+        x = diagnose.Inputs(self.inputs([normal, normal]))
+        c = diagnose.check_wall(x)
+        self.assertEqual((c["level"], c["summary"]), ("ok", "Normal: usually 119 to 120 V; lowest 114 V, 1 brief dip"))
+        self.assertIn("1 brief dip of 5 V or more under that (the deepest: 114 V at", c["seen"][1])
+        self.assertIn("one reading", c["seen"][1])
+        self.assertIn("The 1 day before: 1.0 dips a day, lowest 114 V", c["seen"])
+        self.assertIsNone(diagnose.check_wall(diagnose.Inputs(self.inputs([]))))       # (no UPS log)
+        # running low; near the switch to battery; more dips than usual; spells outside the range
+        low = self.day([112] * 1000)
+        c = diagnose.check_wall(diagnose.Inputs(self.inputs([low])))
+        self.assertEqual((c["level"], c["summary"]), ("warn", "The wall voltage runs low: usually 112 to 112 V (120 V "
+                                                               "is normal)"))
+        near = self.day([120] * 1000 + [100])
+        c = diagnose.check_wall(diagnose.Inputs(self.inputs([near])))
+        self.assertEqual((c["level"], c["summary"]),
+                         ("warn", "The wall voltage came within 4 V of where the UPS switches to battery (below 96 V)"))
+        dippy = self.day(([120] * 50 + [114]) * 12)
+        c = diagnose.check_wall(diagnose.Inputs(self.inputs([dippy, normal, normal])))
+        self.assertEqual((c["level"], c["summary"]), ("info", "More dips than usual: 12 in the last 24 hours (1.0 a "
+                                                               "day before)"))
+        recs = [{"kind": "ups", "event": "wall voltage low", "t": self.NOW - 3600 * k, "input_v": 108}
+                for k in (1, 2)] + [{"kind": "ups", "event": "wall voltage normal", "t": self.NOW - 3500, "for_s": 90}]
+        c = diagnose.check_wall(diagnose.Inputs(self.inputs([normal], records=recs)))
+        self.assertEqual((c["level"], c["summary"]), ("warn", "The wall voltage went outside 110 to 127 V 2 times in "
+                                                               "the last 7 days"))
+        self.assertTrue(any("the wall voltage went down, to 108 V for 2 min" in s for s in c["seen"]))
+        # the whole run has it, with the UPS check
+        out = diagnose.run(self.inputs([normal]))
+        self.assertEqual({c["id"] for c in out["checks"]} >= {"ups", "wall"}, True)
+        self.assertFalse([c for c in out["checks"] if c["id"] == "error"])
+
+    def test_the_runtime_in_the_ups_check(self):
+        from hwblackbox import diagnose
+        rt = {"band_w": [200, 225], "now_min": 22.5, "now_day": "2026-12-01", "best_min": 30.0,
+              "best_day": "2026-11-20", "pct": 75, "days": 12}
+        c = diagnose.check_ups(diagnose.Inputs(self.inputs([], {"runtime": rt, "flags": ["fully charged"],
+                                                                "test": "passed"})))
+        self.assertEqual((c["level"], c["summary"]),
+                         ("warn", "The UPS's runtime at a full charge is down to 75 % of its best at this load"))
+        self.assertIn("Runtime at a full charge: about 22.5 min at 200–225 W (75 % of its best at this load, 30 min "
+                      "on 2026-11-20)", c["seen"])
+        recent = dict(rt, best_day="2026-11-28")                     # (its best only days ago: not yet)
+        c = diagnose.check_ups(diagnose.Inputs(self.inputs([], {"runtime": recent, "test": "passed"})))
+        self.assertEqual(c["level"], "ok")
+        best = dict(rt, best_day="2026-12-01", pct=100, now_min=30.0)
+        c = diagnose.check_ups(diagnose.Inputs(self.inputs([], {"runtime": best, "test": "passed"})))
+        self.assertIn("(its best at this load so far)", c["seen"][-1])
+
+    def test_the_page(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "hwblackbox", "dashboard", "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        for bit in ("function wallChart(series, marks)", 'out.name += " (the same as the input)"', "upsCard(sv.ups, "
+                    "o.ups_wall)", 'R("Runtime at a full charge"', "const key = info.chart || meta.unit",
+                    "function fmtVal(v, unit, dec = null)", 'at("min_t")'):
+            self.assertIn(bit, page)
 
 
 def parse_epoch(text):

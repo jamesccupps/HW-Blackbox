@@ -5,7 +5,9 @@ through Windows' own HID functions (hid.dll): no driver, nothing to install, and
                           a change): on battery, the input and output voltage, the load (% and W), the battery's
                           charge, runtime and voltage, and its flags
   records ("ups")         connected / not answering, on battery / back on wall power (with the seconds before the
-                          switch), low battery, overload, AVR boost / buck, self-test results
+                          switch), low battery, overload, AVR boost / buck, self-test results, and (1.5.0) the wall
+                          voltage outside its range (wall_range) and back
+  state\ups_runtime.json  (1.5.0) the runtime the UPS gives at full charge, by load, a median a day (RuntimeLog)
 
 How: the UPS sends its status (and charge, runtime, power) by itself every few seconds; those reports are read as
 they come ("ups-listen"), so a switch to battery shows the moment the UPS says so. The voltages and the load are asked
@@ -42,6 +44,8 @@ FIND_S = 10.0           # seconds between looks for a UPS when there's none (the
 FIND_SLOW_S = 60.0      # ... and after that (a PC without a UPS: a look at its USB devices' kinds a minute)
 FIND_SLOW_AFTER = 120.0
 RING = 12               # polls kept for the record of a switch (the seconds before it)
+WALL_DIP_V = 5.0        # a dip (or a rise) of the wall voltage: a reading this far from its usual (the median)
+WALL_BACK_V = 1.0       # a spell outside wall_range ends this far back inside it (whole volts flicker at an edge)
 
 # the HID Power Device class's usages (usb.org's "Usage Tables for HID Power Devices" 1.0): page 0x84, power device
 POWER = {0x02: "PresentStatus", 0x04: "UPS", 0x05: "PowerSupply", 0x10: "BatterySystem", 0x12: "Battery",
@@ -492,6 +496,150 @@ def fmt_secs(s):
     return "%d h %02d min" % (s // 3600, (s % 3600) // 60)
 
 
+# the wall voltage (1.5.0) --------------------------------------------------------------------------------------------
+
+def wall_range(nominal=None, reading=None):
+    """(low, high): the wall voltage outside which a spell is recorded. A 120 V supply: 110 to 127 V, the edges of the
+    widest range the US standard (ANSI C84.1, range B) allows; 220 to 240 V: ±10 % (EN 50160). nominal is the UPS's
+    own (its ConfigVoltage); without it, guessed from a reading. None when there's neither."""
+    n = nominal or (230 if (reading or 0) > 170 else 120 if (reading or 0) > 60 else None)
+    if not n:
+        return None
+    if n <= 140:
+        return round(n * 110 / 120, 1), round(n * 127 / 120, 1)
+    return round(n * 0.9, 1), round(n * 1.1, 1)
+
+
+def _runs(rows, test, gap=60.0):
+    """The runs of rows [(t, v)] that meet test, as [first t, last t, readings, lowest, highest]; a gap of more than
+    gap seconds between rows (the PC off) ends a run."""
+    out, cur, prev = [], None, None
+    for t, v in rows:
+        if cur and (not test(v) or t - prev > gap):
+            out.append(cur)
+            cur = None
+        if test(v):
+            if cur:
+                cur[1], cur[2], cur[3], cur[4] = t, cur[2] + 1, min(cur[3], v), max(cur[4], v)
+            else:
+                cur = [t, t, 1, v, v]
+        prev = t
+    if cur:
+        out.append(cur)
+    return out
+
+
+def wall_summary(ts, volts, on_battery=None, nominal=None):
+    """The wall voltage over a stretch of the UPS's log: {"n", "median", "usual": [5th, 95th percentile], "lowest":
+    [V, t], "highest": [V, t], "dips": runs WALL_DIP_V or more under the median, "rises": as far over it, "outside":
+    runs outside wall_range, "range": wall_range}, each run [first t, last t, readings, lowest, highest]. Readings on
+    battery (or near 0 V: the wall power gone) are left out. None without a reading."""
+    rows = []
+    for i, (t, v) in enumerate(zip(ts, volts)):
+        if v is None or v != v or v < 60 or (on_battery is not None and on_battery[i] == 1):
+            continue
+        rows.append((t, float(v)))
+    if not rows:
+        return None
+    vals = sorted(v for _t, v in rows)
+
+    def pct(p):
+        return vals[min(len(vals) - 1, int(p * (len(vals) - 1) + 0.5))]
+    median = pct(0.5)
+    low = min(rows, key=lambda r: (r[1], r[0]))
+    high = max(rows, key=lambda r: (r[1], -r[0]))
+    rng = wall_range(nominal, median)
+    return {"n": len(rows), "median": median, "usual": [pct(0.05), pct(0.95)],
+            "lowest": [low[1], low[0]], "highest": [high[1], high[0]],
+            "dips": _runs(rows, lambda v: v <= median - WALL_DIP_V),
+            "rises": _runs(rows, lambda v: v >= median + WALL_DIP_V),
+            "outside": _runs(rows, lambda v: v < rng[0] or v > rng[1]) if rng else [], "range": rng}
+
+
+class RuntimeLog:
+    """The runtime the UPS gives at full charge, by load (bands of BAND_W watts): a median a day, kept in
+    state\\ups_runtime.json for DAYS days. An aging battery's runtime at the same load falls, so each day is held
+    against the best day there was (a new battery sets a new best by itself). Kept as watt-hours (runtime x load),
+    which barely move within a band, and shown as minutes at the load of the moment."""
+    BAND_W = 25
+    DAYS = 400
+    MIN_N = 720             # polls a band needs in a day to count (half an hour at 2.5 s: a day with a few minutes at
+    #                         a load read 4.5 % over the rest on 2026-11-28, and the best day is a maximum)
+
+    def __init__(self, path, serial=None):
+        self.path, self.serial = path, serial
+        self.days = {}                          # "YYYY-MM-DD" -> {band: [median Wh, polls]}
+        self.today, self.counts = None, {}      # today's band -> {Wh: polls}
+        self.saved_at = 0.0
+        from .util import read_json
+        d = read_json(path) if path else None
+        if isinstance(d, dict) and d.get("serial") == serial:
+            if isinstance(d.get("days"), dict):
+                self.days = {k: v for k, v in d["days"].items() if isinstance(v, dict)}
+            if isinstance(d.get("counts"), dict) and isinstance(d.get("today"), str):
+                self.today, self.counts = d["today"], d["counts"]
+
+    @staticmethod
+    def _median(counts):
+        total, run = sum(counts.values()), 0
+        for k in sorted(counts, key=float):
+            run += counts[k]
+            if run * 2 >= total:
+                return float(k)
+        return None
+
+    def _close_day(self):
+        if self.today and self.counts:
+            day = {b: [round(self._median(c), 2), sum(c.values())] for b, c in self.counts.items()
+                   if sum(c.values()) >= self.MIN_N}
+            if day:
+                self.days[self.today] = day
+            for k in sorted(self.days)[:-self.DAYS]:
+                del self.days[k]
+
+    def add(self, r, now):
+        """A reading: counted when it's on wall power at a full charge with a runtime and a load."""
+        if r.get("on_battery") or r.get("charge_pct") != 100 or not r.get("runtime_min") or not r.get("load_w"):
+            return
+        day = dt.date.fromtimestamp(now).isoformat()
+        if day != self.today:
+            self._close_day()
+            self.today, self.counts = day, {}
+        band = str(int(r["load_w"] // self.BAND_W * self.BAND_W))
+        wh = "%.1f" % (r["runtime_min"] * r["load_w"] / 60.0)
+        c = self.counts.setdefault(band, {})
+        c[wh] = c.get(wh, 0) + 1
+        if now - self.saved_at > 3600:
+            self.save(now)
+
+    def save(self, now=None):
+        from .util import write_json
+        self.saved_at = time.time() if now is None else now
+        try:
+            write_json(self.path, {"serial": self.serial, "days": self.days, "today": self.today,
+                                   "counts": self.counts})
+        except OSError:
+            pass
+
+    def view(self, load_w):
+        """At the load of the moment: {"band_w": [low, high], "now_min", "now_day", "best_min", "best_day", "pct",
+        "days"}, or None before there's a day to go on."""
+        if not load_w:
+            return None
+        band = str(int(load_w // self.BAND_W * self.BAND_W))
+        days = {d: v[band][0] for d, v in self.days.items() if band in v}
+        c = self.counts.get(band) if self.today else None
+        if c and sum(c.values()) >= self.MIN_N:
+            days[self.today] = self._median(c)
+        if not days:
+            return None
+        now_day = max(days)
+        best_day = max(days, key=lambda d: (days[d], d))
+        return {"band_w": [int(band), int(band) + self.BAND_W], "now_min": round(days[now_day] * 60 / load_w, 1),
+                "now_day": now_day, "best_min": round(days[best_day] * 60 / load_w, 1), "best_day": best_day,
+                "pct": round(100.0 * days[now_day] / days[best_day]), "days": len(days)}
+
+
 # the watch -----------------------------------------------------------------------------------------------------------
 
 class UpsWatch:
@@ -524,6 +672,8 @@ class UpsWatch:
         self.error = None
         self.logger = CsvLogger("ups_", COLUMNS)
         self.listener = None
+        self.wall = None                        # a spell of the wall voltage outside wall_range: {"kind", "since", ...}
+        self.runtime = None                     # RuntimeLog, for the UPS connected (by its serial)
 
     # the threads -----------------------------------------------------------------------------------------------
 
@@ -548,6 +698,9 @@ class UpsWatch:
             stop.wait(BUSY_POLL_S if self.busy() else POLL_S)
         self._close()
         self.logger.close()
+        if self.runtime:
+            with self.lock:
+                self.runtime.save()
 
     def _connect(self, stop):
         try:
@@ -567,6 +720,10 @@ class UpsWatch:
         now = self.clock()
         self.settings_at = now
         with self.lock:
+            if self.runtime is None or self.runtime.serial != self.info.get("serial"):
+                if self.runtime:
+                    self.runtime.save()
+                self.runtime = RuntimeLog(paths.P.ups_runtime, self.info.get("serial"))
             was_lost = self.lost_at
             self.connected_at, self.lost_at, self.error = now, None, None
             self.jrnl.write("ups", {"event": "connected", "maker": self.info.get("maker"),
@@ -654,6 +811,8 @@ class UpsWatch:
             self._apply(got, now)
             r = self.reading
             self.ring.append((now, r.get("input_v"), r.get("output_v"), r.get("on_battery")))
+            if self.runtime:
+                self.runtime.add(r, now)
             if now - self.row_at >= (0 if self.busy(now) else ROW_S - 0.5):
                 self.row_at = now
                 row = self.row(r, now)
@@ -724,6 +883,38 @@ class UpsWatch:
         if "test" in got and old.get("test") != got["test"] and not first_read and \
                 got["test"] in ("passed", "warning", "error", "aborted"):
             self._event(now, "self-test", {"result": got["test"]})
+        self._wall(new, got, now)
+
+    def _wall(self, r, got, now):
+        """The wall voltage outside wall_range while the UPS is on wall power: a record when a spell starts and one
+        when it ends (how long, how far it went). A switch to battery ends one: the UPS took over, and that has a
+        record of its own. A reading near 0 V is the wall power gone, which the switch to battery says."""
+        spell = self.wall
+        if spell and r.get("on_battery"):
+            self.wall = None
+            self._event(now, "wall voltage normal", {"was": spell["kind"], "for_s": round(now - spell["since"], 1),
+                                                     "lowest_v": spell["lowest"], "highest_v": spell["highest"],
+                                                     "then": "on battery"})
+            return
+        v = got.get("input_v")
+        if v is None or r.get("on_battery") or v < 60:
+            return
+        rng = wall_range(r.get("nominal_input_v"), v)
+        if not rng:
+            return
+        lo, hi = rng
+        if spell:
+            spell["lowest"], spell["highest"] = min(spell["lowest"], v), max(spell["highest"], v)
+            if (v >= lo + WALL_BACK_V) if spell["kind"] == "low" else (v <= hi - WALL_BACK_V):
+                self.wall = None
+                self._event(now, "wall voltage normal", {"was": spell["kind"], "for_s": round(now - spell["since"], 1),
+                                                         "lowest_v": spell["lowest"], "highest_v": spell["highest"],
+                                                         "range_v": [lo, hi]})
+        elif v < lo or v > hi:
+            kind = "low" if v < lo else "high"
+            self.wall = {"kind": kind, "since": now, "lowest": v, "highest": v}
+            self._event(now, "wall voltage " + kind, {"range_v": [lo, hi], "transfer_v": [
+                r.get("transfer_low_v"), r.get("transfer_high_v")] if r.get("transfer_low_v") else None})
 
     def _left(self, r):
         bits = []
@@ -768,7 +959,10 @@ class UpsWatch:
                         "connected_at": iso_at(self.connected_at) if self.connected_at else None,
                         "lost_at": iso_at(self.lost_at) if self.lost_at else None,
                         "on_battery_since": iso_at(self.on_battery_since) if self.on_battery_since else None,
-                        "notice": self.notice, "last_event": self.last_event, "error": self.error})
+                        "notice": self.notice, "last_event": self.last_event, "error": self.error,
+                        "wall_range": wall_range(r.get("nominal_input_v"), r.get("input_v")),
+                        "wall_spell": dict(self.wall, since=iso_at(self.wall["since"])) if self.wall else None,
+                        "runtime": self.runtime.view(r.get("load_w")) if self.runtime else None})
         return out
 
     def state_word(self):
@@ -939,7 +1133,8 @@ def report(before, last, boot, reader=read_once, waits=(3, 3, 3)):
     out += [t for _, t in tail]
     for r in recs:
         extra = ", ".join("%s %s" % (k, r[k]) for k in ("input_v", "input_v_before", "on_battery_s", "charge_pct",
-                                                        "result", "why") if r.get(k) is not None)
+                                                        "result", "why", "for_s", "lowest_v", "highest_v")
+                          if r.get(k) is not None)
         out.append("%s  %s%s" % (r.get("ts", "?").replace("T", " "), r.get("event"), " (%s)" % extra if extra else ""))
     if after is not None:
         out.append("AFTER THE BOOT (%s): %s" % (now_iso().replace("T", " ")[:19], describe_state(after)))

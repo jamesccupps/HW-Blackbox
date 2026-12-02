@@ -466,13 +466,15 @@ function redraw(el, html, attr) {
   el.innerHTML = html;
   if (key != null) { const n = $$(`[${attr}]`, el).find(x => x.getAttribute(attr) === key); if (n) n.focus({preventScroll: true}); }
 }
-function fmtVal(v, unit) {
+// (dec: decimals of its own, as the wall voltage's whole volts, which "114.000 V" made look exact)
+function fmtVal(v, unit, dec = null) {
   if (v == null || Number.isNaN(v)) return "–";
   const u = unit || "";
   if (u === "P") return "P" + Math.round(v);
   let d = 1;
   if (u === "V") d = 3; else if (u === "MHz" || u === "RPM" || u === "MB") d = 0;
   else if (u === "x") d = 2; else if (u === "GB") d = v >= 10 ? 1 : 2; else if (u === "%") d = v >= 100 ? 0 : 1;
+  if (dec != null) d = Number.isInteger(v) ? 0 : dec;
   return v.toLocaleString("en-US", {minimumFractionDigits: d, maximumFractionDigits: d}) + (u ? " " + (u === "x" ? "×" : u) : "");
 }
 function gb(v) { return v == null ? "–" : (v >= 100 ? Math.round(v) : v.toFixed(1)) + " GB"; }
@@ -759,7 +761,7 @@ TABS.overview = {every: 5000, async load() {
         // (one with no readings before it, as when it came before HW Blackbox was installed: when the PC came back)
         : po.length && isoT(po[po.length - 1].boot) ? `<div class="reading"><span class="l">Last</span><span class="r" title="No readings from before it: this is when the PC came back on">before ${fmtDateTime(isoT(po[po.length - 1].boot), true)}</span></div>` : "") +
       since + `</div>` +
-    upsCard(sv.ups) +
+    upsCard(sv.ups, o.ups_wall) +
     `<div class="card"><h3>Disks<span class="right"><a href="#charts:168:${(o.disks || []).map(diskId).join(",")}">chart</a></span></h3>${disks}` +
       // the drives themselves (Windows' own health check, the temperature and wear: once an hour)
       drives.map(d => `<div class="reading"><span class="l" title="${esc((d.bus || "") + " " + (d.media || "") + ", " + d.size_gb + " GB")}">Disk ${esc(d.disk)} · ${esc(d.model)}</span>` +
@@ -775,8 +777,9 @@ TABS.overview = {every: 5000, async load() {
       note("Last app incident", attrs.last_incident) +
     `</div>`;
 }};
-// A UPS on USB (1.3.0): what it says now, from the service's status ("" without one)
-function upsCard(u) {
+// A UPS on USB (1.3.0): what it says now, from the service's status ("" without one); w: the last 24 hours of the
+// wall voltage from its log (1.5.0, the server's ups_wall_day)
+function upsCard(u, w) {
   if (!u) return "";
   const R = (l, v, cls = "") => v == null || v === "" ? "" : `<div class="reading"><span class="l">${esc(l)}</span><span class="r ${cls}" style="font-size:13px">${v}</span></div>`;
   const state = !u.answering ? ["warn-t", "not answering over USB"]
@@ -789,8 +792,11 @@ function upsCard(u) {
     R("Power", esc(state[1]) + (avr.length ? ` <span class="dim" title="The UPS is correcting the wall voltage (AVR)">(${esc(avr[0] === "boost" ? "raising a low voltage" : "lowering a high voltage")})</span>` : ""), state[0]) +
     (u.answering ?
       R("Wall voltage in · out", u.input_v != null ? `${u.input_v} V · ${u.output_v != null ? u.output_v + " V" : "–"}` : null) +
+      (u.wall_spell ? R("Wall voltage now", esc(`${u.wall_spell.kind} since ${fmtTime(isoT(u.wall_spell.since))} (${u.wall_spell.kind === "low" ? "lowest " + u.wall_spell.lowest : "highest " + u.wall_spell.highest} V)`), "bad-t") : "") +
+      (w ? R("Last 24 hours", `<a href="#charts:24:ups:input_v,ups:output_v" title="Usually: the middle 90 % of the readings. A dip: 5 V or more under the usual. The chart marks each.">usually ${fmtVal(w.usual[0], "", 1)}–${fmtVal(w.usual[1], "V", 1)} · lowest ${fmtVal(w.lowest[0], "V", 1)} · ${w.dips_n ? w.dips_n + " dip" + (w.dips_n === 1 ? "" : "s") : "no dips"}</a>`, w.outside_n ? "warn-t" : "") : "") +
       R("Load", u.load_pct != null ? `${u.load_pct} %${u.load_w != null ? " · " + u.load_w + " W" : ""}${u.nominal_w ? " of " + u.nominal_w + " W" : ""}` : null) +
       R("Battery", u.charge_pct != null ? `${u.charge_pct} %${u.runtime_min != null ? " · about " + Math.round(u.runtime_min) + " min" : ""}${u.battery_v != null ? " · " + u.battery_v + " V" : ""}` : null) +
+      (u.runtime ? R("Runtime at a full charge", `<span title="At ${u.runtime.band_w[0]}–${u.runtime.band_w[1]} W, against the best day at that load (${esc(u.runtime.best_day)}); a battery's runtime falls as it ages">about ${Math.round(u.runtime.now_min)} min · ${u.runtime.best_day === u.runtime.now_day ? "its best yet" : u.runtime.pct + " % of its best"}</span>`, u.runtime.pct <= 80 ? "warn-t" : "") : "") +
       R("Last self-test", u.test ? esc(u.test === "none run" ? "none since it was plugged in" : u.test) : null, u.test === "error" ? "bad-t" : u.test === "warning" ? "warn-t" : "") +
       (warn.length ? R("Warnings", esc(warn.join(", ")), "bad-t") : "") : "") +
     (u.last_event ? R("Last change", esc(u.last_event)) : "") + `</div>`;
@@ -1003,7 +1009,9 @@ function whatHappened(t) { location.hash = "#events:at:" + Math.round(t); }
 let pointer = null;     // where the mouse was last, so a chart redrawn under it keeps its tooltip
 // (tipExtra(i): more rows for the tooltip at point i; floor: the lowest value the scale goes to, at most)
 // (pick(t): a click on the chart, or Enter on its point: what happened then, on the Events tab)
-function drawChart(host, {series, t0, t1, unit, height = 230, marks = [], band = true, title = "", legend = true, minSpan = 0, tipExtra = null, floor = null, pick = whatHappened}) {
+// (dots [{t, v, color, text}]: moments marked where they were, as the wall voltage's dips; a series' own "dash" draws it
+// dashed, "dec" its decimals, and "min_t"/"max_t" the times of each point's minimum and maximum, for the tooltip)
+function drawChart(host, {series, t0, t1, unit, height = 230, marks = [], dots = [], band = true, title = "", legend = true, minSpan = 0, tipExtra = null, floor = null, pick = whatHappened}) {
   const W = Math.max(280, host.clientWidth - 24), H = height, L = 54, R = 12, T = 10, B = 24;
   let lo = Infinity, hi = -Infinity;
   for (const s of series) for (let i = 0; i < s.avg.length; i++) {
@@ -1037,11 +1045,13 @@ function drawChart(host, {series, t0, t1, unit, height = 230, marks = [], band =
         svg += `<polygon points="${up} ${dn}" fill="${s.color}" opacity=".13"/>`;
       }
       const d = sg.map((i, k) => (k ? "L" : "M") + x(s.t[i]).toFixed(1) + " " + y(s.avg[i]).toFixed(1)).join("");
-      svg += sg.length === 1 ? `<circle cx="${x(s.t[sg[0]])}" cy="${y(s.avg[sg[0]])}" r="1.8" fill="${s.color}"/>` : `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.6" stroke-linejoin="round"/>`;
+      svg += sg.length === 1 ? `<circle cx="${x(s.t[sg[0]])}" cy="${y(s.avg[sg[0]])}" r="1.8" fill="${s.color}"/>` : `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.6" stroke-linejoin="round"${s.dash ? ` stroke-dasharray="${s.dash}"` : ""}/>`;
     }
   }
+  for (const p of dots) if (p.t >= t0 && p.t <= t1 && p.v != null) svg += `<circle cx="${x(p.t).toFixed(1)}" cy="${y(Math.max(lo, Math.min(hi, p.v))).toFixed(1)}" r="3.2" fill="${p.color}" stroke="var(--panel)" stroke-width="1"><title>${esc(p.text)}</title></circle>`;
   svg += `<line id="xh" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="#8d96a7" stroke-width="1" style="display:none"/></svg>`;
-  const leg = legend ? series.map(s => `<span class="legend"><i style="background:${s.color}"></i>${esc(s.name)}</span>`).join("") : "";
+  const swatch = s => s.dash ? `repeating-linear-gradient(90deg, ${s.color} 0 4px, transparent 4px 7px)` : s.color;
+  const leg = legend ? series.map(s => `<span class="legend"><i style="background:${swatch(s)}"></i>${esc(s.name)}</span>`).join("") : "";
   host.innerHTML = `<div class="title">${title}${leg}</div>` + svg;
   const sv = $("svg", host), xh = $("#xh", sv), tip = $("#tip");
   const move = e => {
@@ -1053,9 +1063,10 @@ function drawChart(host, {series, t0, t1, unit, height = 230, marks = [], band =
     xh.setAttribute("x1", x(ref[best])); xh.setAttribute("x2", x(ref[best])); xh.style.display = "";
     const span = t1 - t0;
     tip.innerHTML = `<div class="t">${span > 26 * 3600 ? fmtDateTime(ref[best]) : fmtTime(ref[best])}</div>` + series.map(s => {
-      const v = s.avg[best]; const mm = band && s.min && s.min[best] != null && s.max[best] !== s.min[best] ? ` <span class="dim">(${fmtVal(s.min[best], s.unit)}–${fmtVal(s.max[best], s.unit)})</span>` : "";
-      return `<div class="row"><span style="color:${s.color}">${esc(s.name)}</span><span>${v == null ? "no data" : fmtVal(v, s.unit)}${mm}</span></div>`;
-    }).join("") + (tipExtra ? tipExtra(best) : "") + marks.filter(m => Math.abs(m.t - ref[best]) < (t1 - t0) / 80).map(m => `<div class="row"><span style="color:${m.color}">${esc(m.text)}</span></div>`).join("") +
+      const v = s.avg[best], at = k => s[k] && s[k][best] != null ? " at " + fmtTime(s[k][best]) : "";
+      const mm = band && s.min && s.min[best] != null && s.max[best] !== s.min[best] ? ` <span class="dim">(${fmtVal(s.min[best], s.unit, s.dec)}${at("min_t")} – ${fmtVal(s.max[best], s.unit, s.dec)}${at("max_t")})</span>` : "";
+      return `<div class="row"><span style="color:${s.color}">${esc(s.name)}</span><span>${v == null ? "no data" : fmtVal(v, s.unit, s.dec)}${mm}</span></div>`;
+    }).join("") + (tipExtra ? tipExtra(best) : "") + [...marks, ...dots].filter(m => Math.abs(m.t - ref[best]) < (t1 - t0) / 80).map(m => `<div class="row"><span style="color:${m.color}">${esc(m.text)}</span></div>`).join("") +
       (pick && FINE ? `<div class="row dim" style="margin-top:4px">Click: what happened then</div>` : "");
     tip.style.display = "block";
     shown = ref[best];
@@ -1117,12 +1128,15 @@ TABS.charts = {every: 60000, async load(force) {
   this.render();
 }, render() {
   if (!cData) return;
+  // a chart per unit; the wall voltage one of its own (1.5.0: 120 V beside the 12 V rail flattened both)
   const host = $("#c-charts"), byUnit = new Map();
   for (const id of Object.keys(cData.series)) {
-    const meta = cCols.find(c => c.id === id); if (!meta) continue;
-    if (!byUnit.has(meta.unit)) byUnit.set(meta.unit, []);
+    const meta = cCols.find(c => c.id === id) || {}, info = (cData.cols || {})[id] || {};
+    if (!meta.id) continue;
+    const key = info.chart || meta.unit;
+    if (!byUnit.has(key)) byUnit.set(key, []);
     const s = cData.series[id];
-    byUnit.get(meta.unit).push({name: meta.label, color: meta.color, unit: meta.unit, t: cData.t, avg: s.avg, min: s.min, max: s.max});
+    byUnit.get(key).push({id, name: meta.label, color: meta.color, unit: meta.unit, dec: info.dec, t: cData.t, avg: s.avg, min: s.min, max: s.max, min_t: s.min_t, max_t: s.max_t});
   }
   const marks = [];
   for (const p of (overview && overview.power_offs) || []) { const t = isoT(p.went_down); if (t) marks.push({t, color: "#ff5d5d", text: "Power-off " + fmtDateTime(t, true)}); }
@@ -1131,12 +1145,45 @@ TABS.charts = {every: 60000, async load(force) {
   $("#tip").style.display = "none";
   // one or two charts get the room there is; more stay compact
   const height = Math.min(byUnit.size === 1 ? 360 : byUnit.size === 2 ? 280 : 230, innerWidth < 640 ? 220 : 999);
-  [...byUnit.entries()].forEach(([u, series], i) => drawChart($("#cc" + i), {series, t0: cData.start, t1: cData.end, unit: u, marks, height,
-    title: `<b>${esc(u === "°C" ? "Temperatures" : u === "W" ? "Power" : u === "V" ? "Voltages" : u === "%" ? "Load" : u === "GB free" ? "Free disk space" : u)}</b>`}));
+  [...byUnit.entries()].forEach(([u, series], i) => {
+    const opts = {series, t0: cData.start, t1: cData.end, unit: u === "wall" ? "V" : u, marks, height,
+      title: `<b>${esc(u === "°C" ? "Temperatures" : u === "W" ? "Power" : u === "V" ? "Voltages" : u === "wall" ? "Wall voltage (the UPS)" : u === "%" ? "Load" : u === "GB free" ? "Free disk space" : u)}</b>`};
+    if (u === "wall") Object.assign(opts, wallChart(series, marks));
+    drawChart($("#cc" + i), opts);
+  });
   const first = Object.values(cData.series)[0];
   const gaps = first ? cData.t.filter((_, i) => first.avg[i] == null).length : 0;
   $("#c-info").textContent = `${cData.rows.toLocaleString()} samples · one point per ${fmtDur(cData.step)}` + (gaps ? ` · ${gaps} empty (the PC off or the logger down)` : "") + " · line: average, band: min to max";
 }};
+// The wall voltage's chart (1.5.0): the UPS passes the wall through, so its output is the same line as its input and
+// hid it; drawn dashed then, over the input. Its dips (WALL_DIP_V or more under the usual) as dots where and when they
+// were, the UPS's records (the switches, the voltage outside its range, the warnings) as lines, and the stretch's usual
+// voltage, lowest and highest in the title.
+const UPS_LEVEL_COLOR = {bad: "#ff5d5d", warn: "#feca57", info: "#5cc8ff"};
+function wallChart(series, marks) {
+  const inp = series.find(s => s.id === "ups:input_v"), out = series.find(s => s.id === "ups:output_v");
+  if (inp && out) {
+    let both = 0, same = 0;
+    inp.avg.forEach((v, i) => { const o = out.avg[i]; if (v != null && o != null) { both++; if (Math.abs(v - o) < 0.3) same++; } });
+    if (both && same >= 0.98 * both) {
+      out.dash = "6 5"; out.name += " (the same as the input)";
+      series.splice(series.indexOf(out), 1); series.push(out);
+    }
+  }
+  const w = cData.wall, dots = [];
+  let title = "";
+  if (w) {
+    const run = (r, low) => `${fmtVal(low ? r[3] : r[4], "V", 1)} at ${fmtTime(r[0])}${r[2] === 1 ? " (one reading)" : ` (${Math.max(1, Math.round(r[1] - r[0]))} s)`}`;
+    for (const r of w.dips) dots.push({t: r[0], v: r[3], color: "#feca57", text: "Dip to " + run(r, true)});
+    for (const r of w.rises) dots.push({t: r[0], v: r[4], color: "#ff9f43", text: "Rise to " + run(r, false)});
+    for (const r of w.outside) dots.push({t: r[0], v: r[3] < w.median ? r[3] : r[4], color: "#ff5d5d", text: `Outside ${w.range[0]}–${w.range[1]} V: ` + run(r, r[3] < w.median)});
+    const n = w.dips_n != null ? w.dips_n : w.dips.length;
+    title = `<span title="The middle 90 % of the readings, and the lowest and highest">usually ${fmtVal(w.usual[0], "", 1)}–${fmtVal(w.usual[1], "V", 1)} · lowest ${fmtVal(w.lowest[0], "V", 1)} at ${fmtTime(w.lowest[1], false)} · highest ${fmtVal(w.highest[0], "V", 1)}</span>` +
+      `<span>${n ? `${n} dip${n === 1 ? "" : "s"} of 5 V or more (dots)` : "no dips of 5 V or more"}</span>`;
+  }
+  const upsMarks = (cData.ups_marks || []).map(m => ({t: m.t, color: UPS_LEVEL_COLOR[m.level] || "#8d96a7", dash: "2 3", text: fmtTime(m.t) + " " + m.text}));
+  return {marks: marks.concat(upsMarks), dots, title: `<b>Wall voltage (the UPS)</b>` + title};
+}
 let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { if (current === "charts") TABS.charts.render(); if (current === "power") TABS.power.render(); if (current === "processes") renderCpuHistory(); }, 150); });
 
 // Power --------------------------------------------------------------------------------------------------------

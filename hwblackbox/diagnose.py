@@ -130,6 +130,8 @@ class Inputs:
         self.drives = d.get("drives") or {}               # state\drives.json: {"drives": [...], "error"}
         self.drive_rows = d.get("drive_rows") or []      # [(t, disk, {column: value})], the last 30 days
         self.sleep_battery = d.get("sleep_battery") or []  # [(slept, woke, (t, %, on AC) before, (t, %, on AC) after)]
+        self.ups_wall_days = d.get("ups_wall_days") or []  # ups.wall_summary of each of the last 24-hour stretches,
+        #                                                    newest first (None for one without readings): 1.5.0
         self._step = None
         self.by_program = collections.defaultdict(list)
         self.minutes = {}                                 # minute's epoch -> its rows
@@ -419,7 +421,115 @@ def check_ups(x):
         advice.append("A battery's wear only shows under load: run the UPS's self-test (its manual says how; it runs "
                       "on battery for a few seconds). Save your work first: if the PC goes off during it, the battery "
                       "is worn.")
+    # (1.5.0) the runtime it gives at a full charge, against the best it gave at the same load
+    rt = u.get("runtime") if u.get("answering") else None
+    if rt:
+        seen.append("Runtime at a full charge: about %g min at %d–%d W%s" % (
+            rt["now_min"], rt["band_w"][0], rt["band_w"][1],
+            " (%d %% of its best at this load, %g min on %s)" % (rt["pct"], rt["best_min"], rt["best_day"])
+            if rt["best_day"] != rt["now_day"] else " (its best at this load so far)"))
+        old = (dt.date.fromisoformat(rt["now_day"]) - dt.date.fromisoformat(rt["best_day"])).days
+        if rt["pct"] <= RUNTIME_LOW_PCT and old >= 7 and level in ("ok", "info"):
+            level, summary = "warn", "%s's runtime at a full charge is down to %d %% of its best at this load" % (
+                name, rt["pct"])
+            advice.append("A battery holds less as it ages (3 to 5 years is usual for a UPS's). Run the UPS's "
+                          "self-test, which also makes it measure its battery again: if the test fails, or the "
+                          "runtime keeps falling, replace the battery.")
     return finding("ups", "UPS", level, summary, "now and the last 7 days", seen, advice, "#events")
+
+
+RUNTIME_LOW_PCT = 80            # the UPS's runtime at a full charge, as a share of its best at the same load
+WALL_CHART = "#charts:24:ups:input_v,ups:output_v"
+
+
+def _run_text(r, now, low=True):
+    """A run of wall_summary's ([first t, last t, readings, lowest, highest]) in a few words."""
+    return "%g V at %s%s" % (r[3] if low else r[4], when(r[0], now),
+                             ", one reading" if r[2] == 1 else ", %d s" % max(1, round(r[1] - r[0])))
+
+
+def check_wall(x):
+    """1.5.0: the wall voltage, as the UPS measures it: its usual level, its dips, spells outside its range (110 to
+    127 V for a 120 V supply), and how near it came to the UPS's switch to battery. None without a UPS log."""
+    from .ups import WALL_DIP_V
+    days = x.ups_wall_days
+    today = days[0] if days else None
+    if not today:
+        return None
+    u = x.status.get("ups") or {}
+    med, (ulo, uhi) = today["median"], today["usual"]
+    (lv, lt), (hv, ht) = today["lowest"], today["highest"]
+    nominal = u.get("nominal_input_v") or (230 if med > 170 else 120)
+    rng = today.get("range") or [None, None]
+    seen = ["Last 24 hours: usually %g to %g V (the middle: %g V); lowest %g V at %s, highest %g V at %s" % (
+        ulo, uhi, med, lv, when(lt, x.now), hv, when(ht, x.now))]
+    advice = []
+    dips = today.get("dips_n", len(today["dips"]))
+    if dips:
+        deep = sorted(today["dips"], key=lambda r: (r[3], r[0]))[:3]
+        seen.append("%d brief dip%s of %g V or more under that (the deepest: %s)" % (
+            dips, "" if dips == 1 else "s", WALL_DIP_V, "; ".join(_run_text(r, x.now) for r in deep)))
+    rises = today.get("rises_n", len(today["rises"]))
+    if rises:
+        seen.append("%d rise%s of %g V or more over it (the highest: %s)" % (
+            rises, "" if rises == 1 else "s", WALL_DIP_V, _run_text(max(today["rises"], key=lambda r: r[4]), x.now,
+                                                                     low=False)))
+    before = [d for d in days[1:] if d]
+    usual_dips = sum(d.get("dips_n", len(d["dips"])) for d in before) / len(before) if before else None
+    if before:
+        seen.append("The %d day%s before: %.1f dips a day, lowest %g V" % (
+            len(before), "" if len(before) == 1 else "s", usual_dips, min(d["lowest"][0] for d in before)))
+    spells = sorted((r for r in x.records if r.get("kind") == "ups" and x.now - r["t"] <= 7 * DAY and
+                     r.get("event") in ("wall voltage low", "wall voltage high")), key=lambda r: r["t"])
+    ends = [r for r in x.records if r.get("kind") == "ups" and r.get("event") == "wall voltage normal"]
+    long_ones = 0
+    for r in spells[-5:]:
+        end = next((e for e in sorted(ends, key=lambda e: e["t"]) if e["t"] >= r["t"]), None)
+        secs = end.get("for_s") if end else None
+        long_ones += bool(secs and secs >= 60)
+        seen.append("%s: the wall voltage went %s, to %s V%s" % (
+            when(r["t"], x.now), "down" if r["event"].endswith("low") else "up", r.get("input_v", "?"),
+            " for %s" % (span(secs) if secs >= 60 else "%d s" % round(secs)) if secs is not None else ""))
+    # (a check that looks fine shows only this line: the lowest and the dips in it too)
+    level, summary = "ok", "Normal: usually %g to %g V; lowest %g V%s" % (
+        ulo, uhi, lv, ", %d brief dip%s" % (dips, "" if dips == 1 else "s") if dips else "")
+    if dips and usual_dips is not None and dips >= max(10, 3 * usual_dips):
+        level, summary = "info", "More dips than usual: %d in the last 24 hours (%.1f a day before)" % (dips, usual_dips)
+        advice.append("Dips that come more often, or get deeper, over days or weeks can be a connection working "
+                      "loose: in an outlet, a power strip, the panel or the service. If they keep growing, have an "
+                      "electrician look.")
+    if spells:
+        level = "warn" if len(spells) >= 3 or long_ones else "info"
+        summary = "The wall voltage went outside %s %d time%s in the last 7 days" % (
+            "%g to %g V" % tuple(rng) if all(rng) else "its range", len(spells), "" if len(spells) == 1 else "s")
+        advice.append("%s is the widest range the supply is meant to stay in. Brief trips outside it when something "
+                      "big starts are usually harmless; long or frequent ones are for the utility (or the building's "
+                      "electrician): the Events tab has each, with how long and how far." %
+                      ("%g to %g V" % tuple(rng) if all(rng) else "The range"))
+    if med < nominal * 0.95 or med > nominal * 1.05:
+        low = med < nominal * 0.95
+        level, summary = "warn", "The wall voltage runs %s: usually %g to %g V (%g V is normal)" % (
+            "low" if low else "high", ulo, uhi, nominal)
+        advice.append("A voltage that stays %s is the supply's: the utility can check it (their transformer or the "
+                      "service to the building). If it's only this outlet, and it drops further when something on "
+                      "the same circuit runs, the circuit is long or loaded: try the UPS on another circuit." %
+                      ("low" if low else "high"))
+    tlo, thi = u.get("transfer_low_v"), u.get("transfer_high_v")
+    near = [(lv - tlo, "below", tlo)] if tlo and lv - tlo <= 5 else []
+    near += [(thi - hv, "above", thi)] if thi and thi - hv <= 5 else []
+    if near:
+        gap, side, at = min(near)
+        level = "warn"
+        summary = "The wall voltage came within %g V of where the UPS switches to battery (%s %g V)" % (
+            max(0, gap), side, at)
+        advice.append("Each switch to battery wears the battery a little, and the UPS can't hold the PC for long "
+                      "if the wall stays there. Frequent or long ones are for the utility or an electrician.")
+    if level == "ok" and dips:
+        advice.append("Brief dips when something big starts (a heat pump, a water heater, a kettle or a microwave on "
+                      "the same circuit) are normal, and the UPS passes them through: it steps in only below %s." %
+                      ("%g V" % tlo if tlo else "its switch point"))
+    return finding("wall", "Wall voltage", level, summary, "the last 24 hours, against the 6 days before", seen,
+                   advice, WALL_CHART)
 
 
 def check_crashes(x):
@@ -1092,7 +1202,7 @@ def check_uptime(x):
 def run(d):
     x = Inputs(d)
     checks = []
-    steps = [check_problems, check_power_offs, check_ups, check_hardware, check_crashes, check_display_resets,
+    steps = [check_problems, check_power_offs, check_ups, check_wall, check_hardware, check_crashes, check_display_resets,
              check_drives,
              lambda x: check_temperature(x, "cpu_temp_c", "CPU", 85, 95, 3, CPU_HEAT),
              lambda x: check_temperature(x, "gpu_temp_c", "GPU", 83, 90, 6, GPU_HEAT),

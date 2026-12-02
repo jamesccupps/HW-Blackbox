@@ -116,6 +116,17 @@ checks every file against. More options are under [Install, in detail](#install-
   high wall voltage (AVR), and its self-tests. Each power-off report says what the UPS said up to the cut, and what its
   battery reads after the boot: drained and charging means it ran on battery; full and resting means it didn't, and
   the power was lost inside the PC.
+- **The wall voltage** (from 1.5.0), as the UPS measures it. A UPS passes the wall's voltage straight through until
+  it leaves the UPS's own window (on a CyberPower CP1500, below 103 V or above 135 V), so its readings are the wall's.
+  A spell outside 110 to 127 V (for a 120 V supply; ±10 % for 230 V) is recorded when it starts and when it ends, with
+  how long and how far. The Overview's UPS card has the last 24 hours (the usual range, the lowest reading, how many
+  dips), and Diagnose checks them against the 6 days before: a voltage that runs low or high, dips coming more often,
+  spells outside the range, and a voltage that came near the UPS's switch to battery. On the Charts tab the wall
+  voltage has a chart of its own: each dip of 5 V or more is a dot where and when it was, the UPS's records are
+  marked, and the tooltip gives the time of each point's lowest and highest reading.
+- **The UPS's battery** (from 1.5.0): the runtime the UPS gives at a full charge, by load, a median a day
+  (`state\ups_runtime.json`), against the best day it had at the same load. A battery's runtime falls as it ages;
+  under 80 % of its best, Diagnose says so.
 
 **Notifications:** each signed-in user gets Windows notifications for what's new: a power-off, an app's crash
 report, a hardware or drive error, a problem that lasts a minute, (from 1.2.0) a new version of HW Blackbox, and
@@ -390,6 +401,7 @@ triggers:
 | `logs\drives_YYYYMMDD.csv` | every hour: each drive's health, temperature, wear and error counts (kept 183 days) |
 | `logs\ups_YYYYMMDD.csv` | a UPS on USB (from 1.3.0): every 5 s, every second while it's on battery or anything's wrong: on battery, the wall voltage in, the voltage out, the load (% and W), the battery's charge, runtime and voltage, its flags (kept 183 days, about 1 MB a day) |
 | `logs\*.csv.gz` | the day logs above once they're two days old, packed to about a tenth of the size (from 1.1.0); read as before |
+| `state\ups_runtime.json` | a UPS on USB (from 1.5.0): its runtime at a full charge, by load in 25 W bands, a median a day (400 days) |
 | `logs\events_YYYYMMDD.jsonl` | the service's records, one JSON object a line (kept 183 days; from 1.2.0 packed into `.jsonl.gz` once they're 35 days old, older than the page reads) |
 | `state\status.json` | the status, every 30 s |
 | `state\sensors.json` | every sensor, with its minimum, maximum and average since the service started: every 5 s while the page is open, every 30 s otherwise (from 1.2.0) |

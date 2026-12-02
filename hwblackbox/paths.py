@@ -86,6 +86,7 @@ class Paths:
         self.ports = os.path.join(self.state, "ports.json")
         self.eventpos = os.path.join(self.state, "eventpos.json")
         self.reports_seen = os.path.join(self.state, "reports_seen.json")
+        self.ups_runtime = os.path.join(self.state, "ups_runtime.json")
         self.last_incident = os.path.join(self.state, "last_incident.json")
         self.inventory = os.path.join(self.state, "sensor_inventory.json")
         self.hardware = os.path.join(self.state, "hardware.json")

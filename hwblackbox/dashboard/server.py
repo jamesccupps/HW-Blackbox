@@ -77,6 +77,9 @@ UPS_COLS = collections.OrderedDict([
     ("ups:battery_v", ("UPS battery voltage", "V", "UPS")),
     ("ups:on_battery", ("UPS on battery (1) or wall power (0)", "", "UPS")),
 ])
+# (1.5.0) the wall voltage's chart of its own, with its dips and the UPS's records marked; the battery's voltage stays
+# with the other voltages
+UPS_WALL = ("ups:input_v", "ups:output_v")
 # the kinds a session agent writes: the only ones taken from sessions\ (which every user can write a folder in)
 AGENT_KINDS = {"display", "taskbar", "shutdown", "startup", "stop", "error"}
 POWEROFF_NAME = re.compile(r"incident_\d{8}_\d{6}\.txt$")
@@ -236,17 +239,22 @@ FLIGHT_CACHE = FlightCache()
 UPS_CACHE = FlightCache()               # (the UPS's days apart: a week of both would push each other out)
 
 
-def bucketed(ts, series, start, end, points):
+def bucketed(ts, series, start, end, points, when=()):
     """Average, minimum and maximum per time bucket; a bucket with no rows is None (a gap: the PC off or the service
-    down)."""
+    down). The columns in `when` also get the times of each bucket's minimum and maximum ("min_t", "max_t": 1.5.0,
+    the UPS's voltages, where a 5-second dip is only a bucket's minimum)."""
     if not ts:
-        return {"t": [], "series": {c: {"avg": [], "min": [], "max": []} for c in series}, "step": None}
+        return {"t": [], "series": {c: dict({"avg": [], "min": [], "max": []}, **({"min_t": [], "max_t": []}
+                                                                                  if c in when else {}))
+                                    for c in series}, "step": None}
     step = max(5.0, (end - start) / max(1, points))
     n = int(math.ceil((end - start) / step))
     sums = {c: [0.0] * n for c in series}
     cnts = {c: [0] * n for c in series}
     mins = {c: [math.inf] * n for c in series}
     maxs = {c: [-math.inf] * n for c in series}
+    mint = {c: [None] * n for c in series if c in when}
+    maxt = {c: [None] * n for c in series if c in when}
     for k, t in enumerate(ts):
         b = min(n - 1, int((t - start) / step))
         for c, vals in series.items():
@@ -256,8 +264,12 @@ def bucketed(ts, series, start, end, points):
                 cnts[c][b] += 1
                 if v < mins[c][b]:
                     mins[c][b] = v
+                    if c in mint:
+                        mint[c][b] = round(t, 1)
                 if v > maxs[c][b]:
                     maxs[c][b] = v
+                    if c in maxt:
+                        maxt[c][b] = round(t, 1)
     out = {}
     for c in series:
         avg, lo, hi = [], [], []
@@ -271,6 +283,8 @@ def bucketed(ts, series, start, end, points):
                 lo.append(None)
                 hi.append(None)
         out[c] = {"avg": avg, "min": lo, "max": hi}
+        if c in mint:
+            out[c].update(min_t=mint[c], max_t=maxt[c])
     return {"t": [round(start + (b + 0.5) * step, 1) for b in range(n)], "series": out, "step": step}
 
 
@@ -343,7 +357,61 @@ def api_overview(q):
         "drives": (read_json(paths.P.drives) or {}).get("drives") or [],
         "milestones": (cfg.get("dashboard") or {}).get("milestones") or [],
         "first_log": cached("first_log", 300, first_log_day),
+        # (1.5.0: the UPS card's last 24 hours of the wall voltage)
+        "ups_wall": cached("ups_wall", 60, ups_wall_day) if (st or {}).get("ups") else None,
     }
+
+
+def ups_nominal():
+    return (((read_json(paths.P.status) or {}).get("ups") or {}).get("nominal_input_v"))
+
+
+def trimmed_wall(s, keep=100):
+    """A wall_summary for the page: each list of runs cut to its `keep` furthest from the usual (most dips are a
+    reading or two), with how many there were ("dips_n", ...)."""
+    if not s:
+        return s
+    for k, far in (("dips", lambda r: r[3]), ("rises", lambda r: -r[4]),
+                   ("outside", lambda r: min(r[3] - s["median"], s["median"] - r[4]))):
+        s[k + "_n"] = len(s[k])
+        s[k] = sorted(sorted(s[k], key=far)[:keep])
+    return s
+
+
+def ups_wall_day(now=None):
+    """The last 24 hours of the wall voltage, from the UPS's log (None without one)."""
+    from ..ups import wall_summary
+    now = now or time.time()
+    ts, vals = UPS_CACHE.rows_between(now - 86400, now, ["input_v", "on_battery"], prefix="ups_")
+    return trimmed_wall(wall_summary(ts, vals["input_v"], vals["on_battery"], ups_nominal())) if ts else None
+
+
+def ups_wall_days(now=None, days=7):
+    """The wall voltage of each of the last `days` 24-hour stretches, newest first (Diagnose; [] without a UPS log)."""
+    from ..ups import wall_summary
+    now = now or time.time()
+    ts, vals = UPS_CACHE.rows_between(now - days * 86400, now, ["input_v", "on_battery"], prefix="ups_")
+    if not ts:
+        return []
+    nominal, out = ups_nominal(), []
+    for k in range(days):
+        i, j = bisect.bisect_left(ts, now - (k + 1) * 86400), bisect.bisect_right(ts, now - k * 86400)
+        out.append(trimmed_wall(wall_summary(ts[i:j], vals["input_v"][i:j], vals["on_battery"][i:j], nominal)))
+    return out
+
+
+def ups_marks(start, end, most=200):
+    """The UPS's records in a chart's range as marks, [{"t", "event", "text", "level"}] (1.5.0): the switches, the
+    wall voltage's spells, its warnings and self-tests (not "connected", nor a warning's end)."""
+    from ..ups import records_between
+    out = []
+    for rec in records_between(start, end):
+        ev = rec.get("event") or ""
+        if ev == "connected" or (ev.endswith(" over") and not ev.startswith("wall")):
+            continue
+        text, level = describe_ups(rec)
+        out.append({"t": rec["t"], "event": ev, "text": text, "level": level})
+    return out[-most:]
 
 
 def first_log_day():
@@ -407,8 +475,11 @@ def api_history(q):
             meta[c] = disk_meta(c[len(DISK):])
             rows += len(dts)
     if ucols:
-        uts, vals = UPS_CACHE.rows_between(start, end, [c[len(UPS):] for c in ucols], prefix="ups_")
-        b = bucketed(uts, {UPS + k: v for k, v in vals.items()}, start, end, points)
+        names = [c[len(UPS):] for c in ucols]
+        uts, vals = UPS_CACHE.rows_between(start, end, list(dict.fromkeys(names + ["input_v", "on_battery"])),
+                                           prefix="ups_")
+        wall = [c for c in ucols if c in UPS_WALL]
+        b = bucketed(uts, {UPS + k: vals[k] for k in names}, start, end, points, when=wall)
         if b["t"] and not out["t"]:                 # (no 5-second rows in the range: the UPS's buckets set the axis)
             out["t"], out["step"] = b["t"], b["step"]
             out["series"] = {k: empty_series(len(b["t"])) for k in out["series"]}
@@ -416,7 +487,13 @@ def api_history(q):
             out["series"][c] = b["series"][c] if b["t"] else empty_series(len(out["t"]))
             label, unit, group = UPS_COLS[c]
             meta[c] = {"label": label, "unit": unit, "group": group}
+            if c in UPS_WALL:                       # (1.5.0: a chart of their own, in tenths of a volt)
+                meta[c].update(chart="wall", dec=1)
         rows += len(uts)
+        if wall:
+            from ..ups import wall_summary
+            out["wall"] = trimmed_wall(wall_summary(uts, vals["input_v"], vals["on_battery"], ups_nominal()))
+        out["ups_marks"] = cached("ups_marks:%d" % round(hours * 60), 60, lambda: ups_marks(start, end))
     out.update({"cols": meta, "start": start, "end": end, "rows": rows})
     return out
 
@@ -726,7 +803,8 @@ def diagnose_inputs(now=None):
             "flight": {c: [None if v != v else v for v in vals] for c, vals in flight.items()},
             "programs": program_rows(day, now), "power_offs": power_offs(), "records": records,
             "displays": displays, "watched_mem": watched, "drives": read_json(paths.P.drives) or {},
-            "drive_rows": drive_rows, "sleep_battery": sleep_battery(records) if has_battery() else []}
+            "drive_rows": drive_rows, "sleep_battery": sleep_battery(records) if has_battery() else [],
+            "ups_wall_days": ups_wall_days(now) if cached("ups_logged", 300, ups_logged) else []}
 
 
 def sleep_battery(records, edge=900):
@@ -1254,6 +1332,24 @@ def describe_ups(rec):
                                             "error": "failed, its battery needs replacing",
                                             "aborted": "stopped before the end"}.get(r, r), \
             "info" if r == "passed" else "bad" if r == "error" else "warn"
+    rng = rec.get("range_v") or [None, None]
+    if ev in ("wall voltage low", "wall voltage high"):       # (1.5.0: ups.UpsWatch._wall)
+        low = ev.endswith("low")
+        tv = (rec.get("transfer_v") or [None, None])[0 if low else 1]
+        return "The wall voltage %s to %s (outside %s%s)" % (
+            "dropped" if low else "rose", v("input_v"), "%g to %g V" % tuple(rng) if all(rng) else "its usual range",
+            "; the UPS switches to battery %s %g V" % ("below" if low else "above", tv)
+            if isinstance(tv, (int, float)) else ""), "warn"
+    if ev == "wall voltage normal":
+        low = rec.get("was") == "low"
+        s = rec.get("for_s")
+        how = " for %s" % human_secs(s) if isinstance(s, (int, float)) else ""
+        far = v("lowest_v" if low else "highest_v")
+        if rec.get("then") == "on battery":
+            return "The wall voltage was %s%s (%s at its %s), then the UPS switched to battery" % (
+                "low" if low else "high", how, far, "lowest" if low else "highest"), "warn"
+        return "The wall voltage is back in range: it was %s%s, %s at its %s" % (
+            "low" if low else "high", how, far, "lowest" if low else "highest"), "info"
     over = ev.endswith(" over")
     word = ev[:-5] if over else ev
     text, level = UPS_FLAG_TEXT.get(word, ("The UPS: %s" % word, "warn"))
