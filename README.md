@@ -115,7 +115,8 @@ checks every file against. More options are under [Install, in detail](#install-
   reports them, with the seconds before; so are a low battery, an overload, the UPS raising or lowering a sagging or
   high wall voltage (AVR), and its self-tests. Each power-off report says what the UPS said up to the cut, and what its
   battery reads after the boot: drained and charging means it ran on battery; full and resting means it didn't, and
-  the power was lost inside the PC.
+  the power was lost inside the PC. On a laptop (from 1.5.1) a UPS that goes away is "not connected", not a warning:
+  it's usually on the dock, and leaves with it at every undock.
 - **The wall voltage** (from 1.5.0), as the UPS measures it. A UPS passes the wall's voltage straight through until
   it leaves the UPS's own window (on a CyberPower CP1500, below 103 V or above 135 V), so its readings are the wall's.
   A spell outside 110 to 127 V (for a 120 V supply; ±10 % for 230 V) is recorded when it starts and when it ends, with

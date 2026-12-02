@@ -367,7 +367,9 @@ def check_ups(x):
     seen, advice = [], []
     if u:
         from .ups import describe_state
-        seen.append("Now: %s" % (describe_state(u) if u.get("answering") else "not answering over USB"))
+        seen.append("Now: %s" % (describe_state(u) if u.get("answering") else "not connected%s" % (
+            " since %s" % when(parse_iso(u["lost_at"]), x.now) if u.get("lost_at") and parse_iso(u["lost_at"])
+            else "") if u.get("laptop") else "not answering over USB"))
         if u.get("battery_v") is not None:
             seen.append("Its battery: %g V%s; last self-test: %s" % (
                 u["battery_v"], " (%g V nominal)" % u["battery_nominal_v"] if u.get("battery_nominal_v") else "",
@@ -391,6 +393,8 @@ def check_ups(x):
             seen.append("%s: its self-test %s" % (when(r["t"], x.now), "failed" if r["result"] == "error" else
                                                   "found the battery weak"))
     level, summary = "ok", "On wall power; no switch to battery in the last 7 days"
+    if not u:                                     # (records from earlier in the week, but not in this run)
+        summary = "Not connected now; no switch to battery in the last 7 days"
     if switches:
         longest = max((b.get("on_battery_s") or 0) if b else 0 for _r, b in switches)
         level, summary = "info", "Switched to battery %d time%s in the last 7 days%s" % (
@@ -398,7 +402,10 @@ def check_ups(x):
         advice.append("A switch is the UPS doing its job: the wall power dipped or went. Frequent short ones mean the "
                       "wall power sags (a big appliance starting on the same circuit, or the wiring): the Events tab "
                       "has each, with the wall voltage just before it.")
-    if u and not u.get("answering"):
+    if u and not u.get("answering") and u.get("laptop"):
+        # (1.5.1: a laptop's UPS is on its dock, and goes away at every undock: not a fault)
+        summary = "Not connected now: the laptop is undocked, or the UPS's USB cable came out"
+    elif u and not u.get("answering"):
         level, summary = "warn", "%s isn't answering over USB" % name
         advice.append("Check the USB cable between the UPS and the PC, and that the UPS is on.")
     if u.get("test") == "warning":

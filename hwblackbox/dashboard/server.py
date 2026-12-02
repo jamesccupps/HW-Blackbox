@@ -1316,6 +1316,8 @@ def describe_ups(rec):
                                            "; it switches to battery below %s V or above %s V" % tuple(tv)
                                            if all(tv) else ""), "info")
     if ev == "not answering":
+        if rec.get("laptop"):                                 # (1.5.1: on a laptop, mostly an undock)
+            return "The UPS is no longer connected over USB: the laptop was undocked, or its cable came out", "info"
         return "The UPS stopped answering over USB (its cable, or it was turned off)", "warn"
     if ev == "on battery":
         if rec.get("already"):

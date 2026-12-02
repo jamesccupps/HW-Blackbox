@@ -2833,7 +2833,7 @@ class NewIn130Test(TempData):
         import threading
         from hwblackbox import ups
         dev, rec, now = FakeUps(), Recorder(), [1764340000.0]
-        w = ups.UpsWatch(rec, 30, finder=lambda: dev, clock=lambda: now[0])
+        w = ups.UpsWatch(rec, 30, finder=lambda: dev, clock=lambda: now[0], portable=False)
         self.addCleanup(w.logger.close)
         w._connect(threading.Event())
         return w, dev, rec, now
@@ -3395,7 +3395,7 @@ class NewIn150Test(TempData):
         import threading
         from hwblackbox import ups
         dev, rec, now = FakeUps(), Recorder(), [self.NOW]
-        w = ups.UpsWatch(rec, 30, finder=lambda: dev, clock=lambda: now[0])
+        w = ups.UpsWatch(rec, 30, finder=lambda: dev, clock=lambda: now[0], portable=False)
         self.addCleanup(w.logger.close)
         w._connect(threading.Event())
         return w, dev, rec, now
@@ -3620,10 +3620,48 @@ class NewIn150Test(TempData):
             self.assertIn(bit, page)
 
 
-class NewIn151Test(unittest.TestCase):
+class NewIn151Test(TempData):
     """1.5.1: Settings → Updates, with "Check for updates" (until then only a small "check now" on the Overview's
     Service card asked GitHub, and a release out that morning wasn't offered until the next day's look), and the
-    header's version a link to it."""
+    header's version a link to it; and on a laptop, a UPS that goes away with the dock isn't a warning."""
+
+    def test_a_laptops_ups_goes_away_with_the_dock_quietly(self):
+        import threading
+        from hwblackbox import diagnose, ups
+        from hwblackbox.dashboard.server import describe_ups
+        for laptop in (True, False):
+            dev, rec, now = FakeUps(), Recorder(), [1764600000.0]
+            w = ups.UpsWatch(rec, 30, finder=lambda: dev, clock=lambda: now[0], portable=laptop)
+            self.addCleanup(w.logger.close)
+            w._connect(threading.Event())
+            dev.gone = True
+            with self.assertRaises(ups.Gone):
+                w.poll()
+            now[0] += 60
+            w._lost("the UPS stopped answering (1167)")
+            lost = rec.recs[-1]
+            self.assertEqual((lost["event"], lost.get("laptop")), ("not answering", True if laptop else None))
+            v = w.view()
+            self.assertEqual((v["laptop"], v["answering"]), (laptop, False))
+            self.assertEqual(w.state_word(), "not connected" if laptop else "not answering")
+            text, level = describe_ups(lost)
+            self.assertEqual(level, "info" if laptop else "warn")
+            self.assertIn("the laptop was undocked" if laptop else "stopped answering", text)
+            c = diagnose.check_ups(diagnose.Inputs({"now": now[0], "status": {"ups": v}, "records": []}))
+            if laptop:
+                self.assertEqual((c["level"], c["summary"]), ("ok", "Not connected now: the laptop is undocked, or "
+                                                                    "the UPS's USB cable came out"))
+                self.assertTrue(c["seen"][0].startswith("Now: not connected since "))
+            else:
+                self.assertEqual((c["level"], c["summary"]), ("warn", "Example Model 1500 isn't answering over USB"))
+        # a laptop started undocked: the week's records, no UPS in this run
+        c = diagnose.check_ups(diagnose.Inputs({"now": now[0], "status": {}, "records": [
+            dict(lost, t=now[0] - 3600)]}))
+        self.assertEqual((c["level"], c["summary"]), ("ok", "Not connected now; no switch to battery in the last 7 "
+                                                            "days"))
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "hwblackbox", "dashboard", "index.html"), encoding="utf-8") as f:
+            self.assertIn('(u.laptop ? ["dim", "not connected"', f.read())
 
     def test_the_settings_section_and_the_header_link(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -784,7 +784,8 @@ TABS.overview = {every: 5000, async load() {
 function upsCard(u, w) {
   if (!u) return "";
   const R = (l, v, cls = "") => v == null || v === "" ? "" : `<div class="reading"><span class="l">${esc(l)}</span><span class="r ${cls}" style="font-size:13px">${v}</span></div>`;
-  const state = !u.answering ? ["warn-t", "not answering over USB"]
+  // (1.5.1: on a laptop the UPS goes away with the dock: "not connected", not a warning)
+  const state = !u.answering ? (u.laptop ? ["dim", "not connected" + (u.lost_at ? " since " + fmtTime(isoT(u.lost_at), false) : "")] : ["warn-t", "not answering over USB"])
     : u.on_battery ? ["bad-t", "on battery" + (u.on_battery_since ? " since " + fmtTime(isoT(u.on_battery_since)) : "")]
     : ["good-t", "on wall power"];
   const warn = (u.flags || []).filter(f => !["charging", "fully charged", "boost", "buck"].includes(f));

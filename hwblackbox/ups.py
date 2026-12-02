@@ -645,7 +645,7 @@ class RuntimeLog:
 class UpsWatch:
     """The UPS, for the service: its threads, its log, its records, and what the status and the page show."""
 
-    def __init__(self, jrnl, keep_days, finder=find, clock=time.time):
+    def __init__(self, jrnl, keep_days, finder=find, clock=time.time, portable=None):
         from .sensors import CsvLogger
         self.jrnl = jrnl
         self.keep_days = keep_days
@@ -674,6 +674,7 @@ class UpsWatch:
         self.listener = None
         self.wall = None                        # a spell of the wall voltage outside wall_range: {"kind", "since", ...}
         self.runtime = None                     # RuntimeLog, for the UPS connected (by its serial)
+        self._portable = portable               # a laptop (None: asked of Windows when first needed)
 
     # the threads -----------------------------------------------------------------------------------------------
 
@@ -738,11 +739,20 @@ class UpsWatch:
             self.listener = threading.Thread(target=self._listen, args=(stop, dev), name="ups-listen", daemon=True)
             self.listener.start()
 
+    def laptop(self):
+        """A laptop or a tablet (its firmware's power role, asked once). There the UPS is usually on the dock, and goes
+        away with it at every undock: that's not a fault, so it isn't a warning (1.5.1)."""
+        if self._portable is None:
+            from . import winapi
+            self._portable = bool(winapi.is_portable())
+        return self._portable
+
     def _lost(self, why):
         now = self.clock()
         with self.lock:
             if self.dev and not self.lost_at:
-                self.jrnl.write("ups", {"event": "not answering", "why": why, "model": self.info.get("model")})
+                self.jrnl.write("ups", {"event": "not answering", "why": why, "model": self.info.get("model"),
+                                        "laptop": self.laptop() or None})
                 self.lost_at = now
             self.reading = dict(self.reading, on_battery=None)
             self.on_battery_since = None
@@ -962,15 +972,16 @@ class UpsWatch:
                         "notice": self.notice, "last_event": self.last_event, "error": self.error,
                         "wall_range": wall_range(r.get("nominal_input_v"), r.get("input_v")),
                         "wall_spell": dict(self.wall, since=iso_at(self.wall["since"])) if self.wall else None,
-                        "runtime": self.runtime.view(r.get("load_w")) if self.runtime else None})
+                        "runtime": self.runtime.view(r.get("load_w")) if self.runtime else None,
+                        "laptop": self.laptop()})
         return out
 
     def state_word(self):
-        """'on wall power', 'on battery' or 'not answering' (None: no UPS)."""
+        """'on wall power', 'on battery', 'not answering' or, on a laptop, 'not connected' (None: no UPS)."""
         if not self.info:
             return None
         if not self.answering():
-            return "not answering"
+            return "not connected" if self.laptop() else "not answering"
         return "on battery" if self.reading.get("on_battery") else "on wall power"
 
     def problems(self):
