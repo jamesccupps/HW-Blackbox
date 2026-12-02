@@ -3620,6 +3620,30 @@ class NewIn150Test(TempData):
             self.assertIn(bit, page)
 
 
+class NewIn151Test(unittest.TestCase):
+    """1.5.1: Settings → Updates, with "Check for updates" (until then only a small "check now" on the Overview's
+    Service card asked GitHub, and a release out that morning wasn't offered until the next day's look), and the
+    header's version a link to it."""
+
+    def test_the_settings_section_and_the_header_link(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "hwblackbox", "dashboard", "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn('<div class="set" id="st-upd"></div>', page)
+        self.assertLess(page.index('id="st-upd"'), page.index('id="st-notify"'))          # (first in Settings)
+        self.assertIn('<a class="ver" id="ver" href="#settings"></a>', page)
+        self.assertIn('$("#ver").addEventListener("click", () => { updMsg = ""; updates(true); });', page)
+        self.assertIn('if (e.target.closest("#st-upd-check")) { updMsg = ""; updates(true); }', page)
+        self.assertIn('else if (e.target.closest("#st-upd-go")) startUpdate();', page)
+        self.assertIn('$("#upd-go").addEventListener("click", startUpdate);', page)       # (one way to start it)
+        self.assertEqual(page.count('fetch("/api/update/install"'), 1)
+        # (drawn whenever the check's answer comes, and with the rest of Settings)
+        updates = page[page.index("async function updates(check)"):page.index("function updLine()")]
+        self.assertIn("renderUpd();", updates)
+        self.assertIn(">Check for updates</button>", page)
+        self.assertIn("Update to ${esc(off.version)}</button>", page)
+
+
 def parse_epoch(text):
     from hwblackbox.util import parse_iso
     return round(parse_iso(text), 3)

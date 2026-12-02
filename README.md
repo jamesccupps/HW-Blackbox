@@ -218,8 +218,10 @@ To remove it too, delete that folder, or from an elevated PowerShell in the rele
 From 1.0.10 on, HW Blackbox updates itself from the page:
 - Once a day the session agent asks GitHub for the latest release, whether or not the page is open (until 1.2.0,
   only while it was). When there's a newer one, a Windows notification says so, once for each version, and the top
-  of the page says so, with **What's new** (the release's page) and **Update**. The Overview's Service card says when
-  it last asked, with **check now**.
+  of the page says so, with **What's new** (the release's page) and **Update**. **Settings → Updates** (from 1.5.1)
+  says which version this is, when GitHub was last asked and what it said, with **Check for updates** and, when
+  there's a newer one, **Update**; clicking the version at the top of the page goes there and asks. The Overview's
+  Service card also says when it last asked, with **check now**.
 - **Update** asks Windows for an admin, then opens a window that downloads the
   release's zip into `C:\ProgramData\HWBlackbox\update` (where only SYSTEM and admins can write), checks it against
   the SHA-256 GitHub gives for it and the one in the release notes, unpacks it, checks it's the version offered, and
@@ -316,7 +318,8 @@ every minute, nothing opened). `home_assistant: false` keeps its readings off Ho
 prints one look at it.
 
 **`updates.check`**: the session agent asks GitHub once a day for a newer release, and a notification says when
-there is one (`false`: never; **check now** on the Service card still asks when clicked).
+there is one (`false`: never; **Check for updates** in Settings, and **check now** on the Service card, still ask
+when clicked).
 
 **`rails_interval_s`**: how often the fast lane writes a row (`0` turns it off; 0.05 s at least). Without a board
 sensor chip it's once a second at most: there are no rails, and faster rows would only repeat the CPU's reading.

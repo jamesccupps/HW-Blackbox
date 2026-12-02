@@ -31,7 +31,8 @@ header { position: sticky; top: 0; z-index: 10; background: rgba(13,16,22,.94); 
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; letter-spacing: .2px; }
 .brand svg { width: 26px; height: 26px; }
 .brand .host { color: var(--muted); font-weight: 500; font-size: 13px; }
-.brand .ver { color: var(--dim); font: 500 12px var(--mono); cursor: default; }
+.brand .ver { color: var(--dim); font: 500 12px var(--mono); text-decoration: none; }
+.brand .ver:hover, .brand .ver:focus-visible { color: var(--text); text-decoration: underline; }
 /* after an update: the program is newer than this page */
 .newver { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; padding: 7px 22px;
   background: rgba(92,200,255,.12); border-bottom: 1px solid rgba(92,200,255,.3); font-size: 13px; }
@@ -249,7 +250,7 @@ tr.pick { cursor: pointer; }
   <div class="bar">
     <div class="brand">
       <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#151a23" stroke="#252c39"/><path d="M4 19h6l3-9 5 15 3-8h7" fill="none" stroke="#5cc8ff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      HW Blackbox <span class="ver" id="ver"></span> <span class="host" id="host"></span>
+      HW Blackbox <a class="ver" id="ver" href="#settings"></a> <span class="host" id="host"></span>
     </div>
     <div class="chips" id="chips"></div>
     <div class="updated" id="updated"></div>
@@ -379,6 +380,7 @@ tr.pick { cursor: pointer; }
   </section>
 
   <section id="tab-settings" role="tabpanel">
+    <div class="set" id="st-upd"></div>
     <div class="set" id="st-notify"><span class="dim">Loading…</span></div>
     <div class="set" id="st-ha"></div>
     <div class="set" id="st-about"></div>
@@ -594,7 +596,7 @@ async function header() {
     // the page's version; after an update the program answers with a newer one, and the page offers a reload
     const pv = PAGE_VERSION || o.version, moved = !!(PAGE_VERSION && o.version && o.version !== PAGE_VERSION);
     $("#ver").textContent = pv ? "v" + pv : "";
-    $("#ver").title = "This page is HW Blackbox " + pv + (moved ? "; the program is " + o.version : "");
+    $("#ver").title = "This page is HW Blackbox " + pv + (moved ? "; the program is " + o.version : "") + ". Click: check for updates";
     $("#nv-new").textContent = o.version; $("#nv-old").textContent = PAGE_VERSION;
     // (an update started from this page: the new version answers, so the page becomes it, with nothing to click)
     if (moved && updStarted) { location.reload(); return; }
@@ -820,6 +822,7 @@ async function updates(check) {
   }
   if (upd.checking) setTimeout(() => updates(false), 4000);
   if (current === "overview" && TABS.overview) TABS.overview.load().catch(() => {});
+  renderUpd();
 }
 function updLine() {
   if (!upd) return "";
@@ -836,21 +839,50 @@ document.addEventListener("click", e => {
   e.preventDefault();
   updates(true);
 });
-$("#upd-go").addEventListener("click", async e => {
-  const btn = e.target, ver = upd && upd.offer ? upd.offer.version : "";
+// Update, from the strip at the top or from Settings: what it's doing shows in both
+async function startUpdate() {
+  const btn = $("#upd-go"), ver = upd && upd.offer ? upd.offer.version : "";
+  const say = html => { $("#upd-text").innerHTML = html; updMsg = $("#upd-text").textContent; renderUpd(); };
   btn.disabled = true;
   updStarted = true;
-  $("#upd-text").innerHTML = "<b>Windows is asking for an admin.</b> Then the update runs in a window of its own.";
+  $("#upd").hidden = false;
+  say("<b>Windows is asking for an admin.</b> Then the update runs in a window of its own.");
   try {
     const r = await fetch("/api/update/install", {method: "POST", headers: {"X-HWB": "1"}}).then(r => r.json());
-    if (r.started) { $("#upd-text").innerHTML = `<b>Updating to ${esc(ver)}</b> in its own window. When it's done, this page reloads itself.`; btn.hidden = true; return; }
-    $("#upd-text").innerHTML = `<b>The update didn't start:</b> ${esc(r.error || "no answer")}.`;
+    if (r.started) { btn.hidden = true; say(`<b>Updating to ${esc(ver)}</b> in its own window. When it's done, this page reloads itself.`); return; }
+    say(`<b>The update didn't start:</b> ${esc(r.error || "no answer")}.`);
   } catch (err) {
-    $("#upd-text").innerHTML = `<b>The update didn't start:</b> ${esc(err.message || String(err))}.`;
+    say(`<b>The update didn't start:</b> ${esc(err.message || String(err))}.`);
   }
   btn.disabled = false;
   updStarted = false;
-});
+  renderUpd();
+}
+$("#upd-go").addEventListener("click", startUpdate);
+// the header's version: Settings → Updates (its link), and GitHub asked now (1.5.1)
+$("#ver").addEventListener("click", () => { updMsg = ""; updates(true); });
+// Settings → Updates (1.5.1): this version, when GitHub was last asked and what it said, "Check for updates", and
+// Update when there's one. Until 1.5.1 the only way to ask was "check now" on the Overview's Service card, which
+// was easy to miss: a release out that morning wasn't offered until the next day's look.
+let updMsg = "";
+function renderUpd() {
+  const el = $("#st-upd"); if (!el) return;
+  const u = upd, off = u && u.offer, ago = u && u.checked ? fmtAgo(Date.now() / 1000 - u.checked) : null;
+  const said = !u ? "…" : u.checking ? "asking GitHub…"
+    : u.error ? `<span class="warn-t" title="${esc(u.error)}">GitHub couldn't be asked</span>${ago ? " (" + ago + ")" : ""}`
+    : !u.checked ? "not asked yet"
+    : off ? `<span class="warn-t">${esc(off.version)} is out</span> (asked ${ago})` : `this is the newest (asked ${ago})`;
+  el.innerHTML = `<h3>Updates</h3>` +
+    `<p>HW Blackbox asks GitHub for its newest release once a day, and a notification says when there's a new one. It installs only when you click Update: Windows asks for an admin, and the download's SHA-256 and signature are checked before anything changes. The settings and the history are kept.</p>` +
+    `<div class="kv" style="max-width:640px"><span class="k">This version</span><span class="v">${esc((u && u.current) || PAGE_VERSION || "?")}</span>` +
+    `<span class="k">Newest release</span><span class="v">${said}</span>` +
+    `<span class="k">Daily check</span><span class="v">${!u ? "…" : u.enabled ? "on" : "off (config.json: updates.check)"}</span></div>` +
+    `<div class="row"><button class="btn" id="st-upd-check"${u && u.checking ? " disabled" : ""}>Check for updates</button>` +
+    (off && u.installable && !updStarted ? `<button class="btn" id="st-upd-go">Update to ${esc(off.version)}</button>` : "") +
+    (off && off.page ? `<a href="${esc(off.page)}" target="_blank" rel="noopener noreferrer">What's new</a>` : "") +
+    `<span class="muted" id="st-upd-msg" role="status">${esc(updMsg)}</span></div>` +
+    (off && !u.installable ? `<p class="dim" style="margin-top:10px">This copy isn't the installed HW Blackbox: install the new version with its Setup.exe.</p>` : "");
+}
 setInterval(() => { if (!document.hidden && Date.now() - updAt > 600000) updates(false); }, 30000);
 
 // the newest milestone already passed (from config.json's dashboard.milestones): what "since the change" counts from
@@ -1523,6 +1555,7 @@ TABS.settings = {every: 10000, async load() {
   if (!$("#tab-settings").contains(document.activeElement) || document.activeElement.type !== "checkbox") this.render();
 }, render() {
   const d = stData; if (!d) return;
+  renderUpd();
   const n = d.notify;
   $("#st-notify").innerHTML = `<h3>Notifications <span class="tag">for ${esc(d.user)}</span></h3>` +
     `<p>Windows notifications when HW Blackbox finds something, so you hear of it without opening this page. Each signed-in user chooses their own. At most one of a kind every 10 minutes, and six an hour.</p>` +
@@ -1542,8 +1575,6 @@ TABS.settings = {every: 10000, async load() {
       : `<div class="row"><button class="btn" data-ha="setup">Set up Home Assistant…</button><span class="muted" id="st-ha-msg" role="status">${esc(stMsg.ha || "")}</span></div>`) +
     `<p class="dim" style="margin-top:10px">${d.installed ? "Windows asks for an admin first (the settings and the token are kept where only admins and the service can read them); then a window of its own asks for the address and a long-lived token, and tries them before keeping them." : "This copy isn't the installed HW Blackbox: as admin, run python -m hwblackbox homeassistant from the installed program."}</p>`;
   $("#st-about").innerHTML = `<h3>About</h3><div class="kv" style="max-width:640px">` +
-    `<span class="k">Version</span><span class="v">${esc(d.version)}</span>` +
-    `<span class="k">Updates</span><span class="v">${d.updates ? "asks GitHub once a day" : "off (config.json: updates.check)"}</span>` +
     `<span class="k">Data</span><span class="v" style="white-space:normal">${esc(d.data_dir)}</span></div>` +
     `<p style="margin-top:10px">The other settings (the apps to watch, the ports, the disk warnings, how long the logs are kept) are in config.json in the data folder: see <a href="https://github.com/jamesccupps/HW-Blackbox#settings" target="_blank" rel="noopener noreferrer">Settings</a> in the README.</p>`;
 }};
@@ -1558,6 +1589,10 @@ $("#tab-settings").addEventListener("change", async e => {
   e.target.disabled = false;
   TABS.settings.render();
   const again = $(`[data-notify="${k}"]`); if (again) again.focus();
+});
+$("#tab-settings").addEventListener("click", e => {
+  if (e.target.closest("#st-upd-check")) { updMsg = ""; updates(true); }
+  else if (e.target.closest("#st-upd-go")) startUpdate();
 });
 $("#tab-settings").addEventListener("click", async e => {
   const b = e.target.closest("#st-test, [data-ha]"); if (!b) return;
