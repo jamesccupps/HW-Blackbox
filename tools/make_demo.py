@@ -192,7 +192,7 @@ def main():
             for drive, free, total in (("C:", c, 930.6), ("D:", 1214.0 - 3.6 * frac, 1863.0)):
                 disk_rows.setdefault(t.strftime("%Y%m%d"), []).append(
                     {"timestamp": t.isoformat(timespec="seconds"), "drive": drive, "free_gb": round(free, 2),
-                     "total_gb": total})
+                     "total_gb": total, "page_gb": 16.0 if drive == "C:" else ""})
         t += dt.timedelta(minutes=1)
     for day, rows_ in disk_rows.items():
         write_csv(os.path.join(logs, "disks_%s.csv" % day), DISK_COLUMNS, rows_)
@@ -231,7 +231,11 @@ def main():
                 rows_.append({"program": p, "cpu_s": c, "mem_mb": "" if mem is None else round(mem, 1),
                               "vram_mb": "" if vram is None else round(vram, 1), "gpu_pct": "" if gpu is None else round(min(100, gpu), 1),
                               "processes": {"chrome.exe": 23, "Discord.exe": 6, "Code.exe": 9}.get(p, 0 if p == "System interrupts" else 1),
-                              "pid": "" if p == "System interrupts" else 1000 + sum(map(ord, p))})
+                              "pid": "" if p == "System interrupts" else 1000 + sum(map(ord, p)),
+                              # (what it wrote in the minute, 1.6.0: the recorder's file, the browser's cache)
+                              "write_mb": "" if p == "System interrupts" else round(
+                                  {"obs64.exe": 620, "chrome.exe": 34, "Game.exe": 18, "Code.exe": 9,
+                                   "MsMpEng.exe": 6}.get(p, 0.4) * w, 1)})
             rows_.sort(key=lambda r: -r["cpu_s"])
             ts = t.isoformat(timespec="seconds")
             day = prog_rows.setdefault(t.strftime("%Y%m%d"), [])
@@ -241,7 +245,8 @@ def main():
             day.append({"timestamp": ts, "seconds": 60.0, "program": "(all)", "cpu_s": round(sum(r["cpu_s"] for r in rows_) + 2.1, 2),
                         "mem_mb": round(sum(num(r, "mem_mb") for r in rows_) + 3100, 1),
                         "vram_mb": round(sum(num(r, "vram_mb") for r in rows_) + 160, 1),
-                        "gpu_pct": round(min(100, max([num(r, "gpu_pct") for r in rows_] + [0]) + 1), 1), "processes": 287, "pid": ""})
+                        "gpu_pct": round(min(100, max([num(r, "gpu_pct") for r in rows_] + [0]) + 1), 1), "processes": 287, "pid": "",
+                        "write_mb": round(sum(num(r, "write_mb") for r in rows_) + 3, 1)})
         t += dt.timedelta(minutes=1)
     for day, rows_ in prog_rows.items():
         write_csv(os.path.join(logs, "programs_%s.csv" % day), PROGRAM_COLUMNS, rows_)

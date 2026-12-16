@@ -113,8 +113,10 @@ driver, and updates itself from its page (decided 2026-11-11). winget would fit 
   folder moves only with `--data-dir` (HWBLACKBOX_DATA is gone). The update stages in a folder made again for SYSTEM
   and the administrators (`update._admins_folder`). The installer's report goes to `logs\install.txt` in the data
   folder, never TEMP.
-- The page changes nothing but the user's own notification settings; anything needing an admin starts a fixed command
-  through Windows' admin prompt (`update.ELEVATED`). Requests are accepted from the page itself only, and from 1.1.3
+- The page changes nothing but the user's own things, in their own folder: their notification settings and (from
+  1.6.0) their milestones (`milestones.json`: the Power tab's "Mark a change"). Anything needing an admin starts a
+  fixed command through Windows' admin prompt (`update.ELEVATED`): the settings' window (`settingsmenu.py`, from
+  1.6.0) asks for its values itself, so nothing typed on the page reaches an elevated command. Requests are accepted from the page itself only, and from 1.1.3
   only from programs in the page's own Windows session (`Handler.same_session`: the connection's other end, from
   Windows' TCP table): a token in the page wouldn't do, since another user's program could read the page too.
 - Times are written with their UTC offset (`util.now_iso`); old files without one are read with `parse_iso(after=)`.
@@ -122,6 +124,13 @@ driver, and updates itself from its page (decided 2026-11-11). winget would fit 
   (`notify.problem_key`: a number with a unit, "3 min", "41.2 GB", "2 programs"). Give a moving number a unit, and
   keep a number that says what the problem is about (a port, "disk 1") without one, or a new problem's notification
   never fires (until 1.2.0 most never did: the 2026-11-21 audit's finding 1).
+- A problem's words, again: a part that could change while the problem lasts must be held for its length (what
+  filled the drive: `disks.DiskWatch.cause`), or said as a time that doesn't move ("since 12 Dec 18:57", not "for
+  3 h": "10 min" turning into "3 h" is a new problem to the notifications). `service.note_problems` writes a
+  "problem" record when one starts and when it's over, by the same key.
+- The PC's setup (`setup.py`, from 1.6.0) is read from SMBIOS (`GetSystemFirmwareTable`) and the registry: no driver,
+  no WMI, nothing written to the hardware. Only a new BIOS or a different memory setup is a milestone
+  (`setup.MILESTONE`): a graphics driver or Windows' monthly update is a record, or the charts would fill with marks.
 - Never trust the clock to delete: `util.prune` deletes nothing while the date has jumped ahead of the newest day
   file (`util.clock_jumped`), and the power-off report takes the newest rows when the clock reads earlier than they
   do (`poweroff.clock_set_back`).

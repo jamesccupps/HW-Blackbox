@@ -103,10 +103,27 @@ checks every file against. More options are under [Install, in detail](#install-
   Processes tab says which program it was. For a program holding 1 GB or more, the log also keeps its biggest
   process and that process's command line (secrets hidden), so Diagnose can say which Python script it was, not just
   "python.exe". The GPU's figures come from Windows' own GPU counters (the ones Task
-  Manager uses), so they work for any make of GPU.
+  Manager uses), so they work for any make of GPU. From 1.6.0 it also keeps what each program wrote in the minute
+  (files mostly), so a drive that fills up has a name beside it.
 - **Disk space.** Every fixed drive's free space, once a minute, to chart over days. The Windows drive is a problem
-  when it gets low or fills up fast (an update unpacking, a download, a runaway log). It also notes a Windows update
-  that's waiting for a restart.
+  when it gets low or fills up fast (an update unpacking, a download, a runaway log), and, from 1.6.0, a second,
+  louder one when it's almost full: programs fail when a drive runs out. "Filling up fast" says what filled it when
+  that can be told: the program that wrote the most, or Windows' page file, whose size is logged too (it grows by
+  tens of GB within minutes when programs ask for more memory than the PC has). Any other drive is a problem when
+  it has almost nothing left. Diagnose looks at the whole week: a drive that ran out four days ago still says so,
+  with the programs that crashed at that moment. It also notes a Windows update that's waiting for a restart.
+- **The PC's setup** (from 1.6.0): the BIOS's version, the memory's speed, the graphics driver and Windows' build,
+  read from the BIOS's own tables and the registry, and what changed in them and when. A new BIOS or a different
+  memory speed is marked on the charts and the power-off list by itself. A memory speed that isn't one of its type's
+  standard ones means a profile (XMP, DOCP, EXPO) is on, and Diagnose says so where it matters, instead of "undo any
+  overclock". Each power-off report lists the setup as it was.
+- **The power-offs as a pattern** (from 1.6.0). The Power tab and Diagnose say how many there were, how far apart,
+  and how many came back by themselves within two minutes. After a change (one you mark on the Power tab with **Mark
+  a change**, or one HW Blackbox noticed) they count the days without one, and say how likely that long a gap is by
+  luck, from how often they came before: "28 days without one would happen by luck about 1 time in 9: not long
+  enough to tell yet. By 23 Jan it would be 1 in 20."
+- **What it told you** (from 1.6.0): every problem HW Blackbox raises is a record when it starts and when it's over,
+  so the Events tab shows what it said and when.
 - **A UPS** (from 1.3.0). A UPS whose USB cable is plugged into the PC (CyberPower, APC, Eaton and most others: those
   that speak USB's standard power-device language) is read through Windows' own functions, with no driver and none of
   its maker's software. HW Blackbox only reads it: nothing is ever sent to the UPS. Every 5 s (every second while
@@ -116,7 +133,9 @@ checks every file against. More options are under [Install, in detail](#install-
   high wall voltage (AVR), and its self-tests. Each power-off report says what the UPS said up to the cut, and what its
   battery reads after the boot: drained and charging means it ran on battery; full and resting means it didn't, and
   the power was lost inside the PC. On a laptop (from 1.6.0) a UPS that goes away is "not connected", not a warning:
-  it's usually on the dock, and leaves with it at every undock.
+  it's usually on the dock, and leaves with it at every undock. On a desktop (from 1.6.0) a UPS that hasn't been read
+  for 10 minutes is a problem, saying whether its USB cable is out or it's connected and silent: a power-off then
+  would have no UPS reading. It's remembered across restarts, and no longer expected after a week away.
 - **The wall voltage** (from 1.5.0), as the UPS measures it. A UPS passes the wall's voltage straight through until
   it leaves the UPS's own window (on a CyberPower CP1500, below 103 V or above 135 V), so its readings are the wall's.
   A spell outside 110 to 127 V (for a 120 V supply; ±10 % for 230 V) is recorded when it starts and when it ends, with
@@ -131,7 +150,9 @@ checks every file against. More options are under [Install, in detail](#install-
 
 **Notifications:** each signed-in user gets Windows notifications for what's new: a power-off, an app's crash
 report, a hardware or drive error, a problem that lasts a minute, (from 1.2.0) a new version of HW Blackbox, and
-(from 1.3.0) the UPS switching to battery, the wall power coming back, and the UPS's battery running low. A
+(from 1.3.0) the UPS switching to battery, the wall power coming back, and the UPS's battery running low. From 1.6.0
+a new version that still isn't installed is told again each week, and once a week there's a summary of the week,
+when it had something in it (power-offs, crashes, a drive that ran low, a UPS that wasn't read). A
 problem whose numbers change as it goes on ("the sensors aren't logging, last sample 3 min ago", the drive filling up)
 is the same problem the whole time. Each kind can be turned off on the page's Settings tab. They're rationed (one of
 a kind every 10 minutes, the UPS's every minute; six an hour), and nothing from before the install is announced.
@@ -255,17 +276,18 @@ Open **HW Blackbox** from the Start menu, or go to `http://127.0.0.1:9070/`. The
 | **Diagnose** | checks over what's been recorded, each with what it found and what to do: power-offs, hardware errors, crashes, display driver resets, the drives, CPU and GPU heat, the rails, the firmware slowing the CPU down, programs stuck busy or growing, RAM, graphics memory, a laptop's battery (its wear, how fast it drains, how low it ran, what it lost asleep), disk space, a waiting update, uptime |
 | **Sensors** | every sensor: current, minimum, maximum and average, since the page opened or since the service started |
 | **Charts** | the 5-second log and the drives' free space over 1 hour to 7 days: the line is the average, the band the minimum and maximum. Click a point (or Enter on it) for what happened then: the Events tab half an hour either side, with the busiest programs of that minute |
-| **Power** | the 4-a-second rails over the last minutes, and every power-off caught |
+| **Power** | the 4-a-second rails over the last minutes, and every power-off caught, with their pattern, this PC's setup, and **Mark a change** (a BIOS setting, a part: what came after it is then told from what came before) |
 | **Events** | the records: apps closing and crashing, shutdowns and who asked, hardware and drive errors, sleep and waking, sessions, ports, Windows' records |
 | **Ports** | who listens where, and port problems |
 | **Incidents** | the power-off and crash reports; **Save as a zip** keeps one with the logs of its day and the status, to hand to someone helping (it holds the programs that ran and their command lines, secrets hidden: look before posting it anywhere public) |
-| **Processes** | what's using the CPU and memory right now, and every program's CPU, memory, graphics memory and GPU use over the last week (pick the programs to chart) |
-| **Settings** | your notifications (and a test one), and the add-ons: Home Assistant, set up or turned off from here |
+| **Processes** | what's using the CPU and memory right now, and every program's CPU, memory, graphics memory and GPU use, and what it wrote, over the last week (pick the programs to chart) |
+| **Settings** | updates, your notifications (and a test one), Home Assistant, the PC's warnings and what's kept (changed in a window of its own, as admin), and how the page looks: dark or light |
 
 The header shows the page's version. After an update, a page that was already open says so and offers a reload.
 
-The dashboard reads; the only things it changes are your own notification settings, and anything that needs an
-admin (an update, Home Assistant) is started in a window of its own after Windows' admin prompt. It listens on
+The dashboard reads; the only things it changes are your own notification settings and your own marks on the Power
+tab, and anything that needs an admin (an update, Home Assistant, the PC's settings) is started in a window of its
+own after Windows' admin prompt: nothing typed on the page goes into it. It listens on
 `127.0.0.1` alone and answers only requests addressed that way (and changes only from the page itself), so a web page
 can't reach it through DNS rebinding. From 1.1.3 it answers only programs in its own Windows session: with two users
 signed in, the first session's agent serves the page, and the other user's programs are refused. Charts can be read
@@ -273,8 +295,11 @@ with the keyboard: Tab to one, then the arrow keys.
 
 ## Settings
 
-`C:\ProgramData\HWBlackbox\config.json`. Admins can edit it; everyone can read it. Change it with an editor run as
-admin, or from an elevated prompt:
+`C:\ProgramData\HWBlackbox\config.json`. Admins can edit it; everyone can read it. From 1.6.0 the page's Settings
+tab shows the warnings' limits, how long things are kept and the apps to watch, and **Change…** opens a window
+(after Windows' admin prompt) that lists them and takes a new value for the one you pick; the same window is
+`python -m hwblackbox settings`, as admin. For the rest, change the file with an editor run as admin, or from an
+elevated prompt:
 
 ```powershell
 & "C:\Program Files\HWBlackbox\python\python.exe" -m hwblackbox set dashboard.port=9071 home_assistant.enabled=true
@@ -283,8 +308,8 @@ admin, or from an elevated prompt:
 `set` checks each setting first, as the service reads them: a name that isn't a setting, or a value it can't take,
 is said and nothing is changed.
 
-The service reads `ports`, `home_assistant`, `dashboard` (its milestones), `disk_warn_gb` and `disk_drop_gb` again
-with every status, every 30 s. The watch list and the sensors' timing take a restart of the service (`Restart-Service HWBlackbox`);
+The service reads `ports`, `home_assistant`, `dashboard` (its milestones), the drive limits (`disk_warn_gb`,
+`disk_drop_gb`, `disk_full_gb`, `disk_warn_other_gb`) and `ups.lost_problem_min` again with every status, every 30 s. The watch list and the sensors' timing take a restart of the service (`Restart-Service HWBlackbox`);
 the dashboard's port, or turning it off, takes signing out and in again (the session agent serves it). A setting of
 the wrong kind (a word where a number goes) keeps its default, and the Overview says which.
 
@@ -305,18 +330,21 @@ the wrong kind (a word where a number goes) keeps its default, and the Overview 
   "home_assistant": {"enabled": false, "env_file": "C:\\ProgramData\\HWBlackbox\\secrets\\home_assistant.env",
                      "entity": "sensor.my_pc_hw_blackbox", "name": "MY-PC HW Blackbox",
                      "ups_entities": "sensor.my_pc_ups"},
-  "ups": {"enabled": true, "keep_days": 183, "home_assistant": true},
+  "ups": {"enabled": true, "keep_days": 183, "home_assistant": true, "lost_problem_min": 10},
   "dashboard": {"enabled": true, "port": 9070,
                 "milestones": [{"at": "2026-10-08T19:03:00", "text": "BIOS setting changed"}]},
   "disk_warn_gb": 10,
   "disk_drop_gb": 10,
+  "disk_full_gb": 2,
+  "disk_warn_other_gb": 5,
   "updates": {"check": true}
 }
 ```
 
 **`ups`**: a UPS on USB is looked for and read when `enabled` (a PC without one: a look at the USB devices' kinds
 every minute, nothing opened). `home_assistant: false` keeps its readings off Home Assistant. `python -m hwblackbox ups`
-prints one look at it.
+prints one look at it. `lost_problem_min` (from 1.6.0): a desktop's UPS that hasn't been read this long is a problem
+(`0`: never; a laptop's never is).
 
 **`updates.check`**: the session agent asks GitHub once a day for a newer release, and a notification says when
 there is one (`false`: never; **Check for updates** in Settings, and **check now** on the Service card, still ask
@@ -329,8 +357,9 @@ sensor chip it's once a second at most: there are no rails, and faster rows woul
 is free, or when it's filling up fast: `disk_drop_gb` gone within an hour, and at that rate under `disk_warn_gb`
 within two hours (`0` turns that off). A drive with plenty of room that swings by tens of GB (temporary files
 written and deleted all day) isn't flagged. Once on, "filling up fast" stays on for 15 minutes, so a swing doesn't
-make it flicker. Other drives are logged and charted, not judged: a data drive that's nearly full is often meant to
-be.
+make it flicker. From 1.6.0: under `disk_full_gb` the Windows drive is "almost full", a problem in its own words,
+so it's told again; and any other fixed drive is a problem under `disk_warn_other_gb` free (`0`: never). The other
+drives aren't watched for filling up: a data drive swings more, and one that's nearly full is often meant to be.
 
 **`watch` rules:**
 - **`match`** and **`exclude`**: a word the command line must or mustn't have.
@@ -340,7 +369,9 @@ be.
   report for any exit but a clean one.
 
 **`milestones`** are marked on the charts, such as a BIOS change you want to compare before and after. The Power tab
-counts the power-offs since the newest one.
+counts the power-offs since the newest one. From 1.6.0 there's no need to type them here: **Mark a change** on the
+Power tab adds one of your own (kept in your own folder, and yours to take away again), and a new BIOS or a
+different memory speed is marked by itself.
 
 **`lhm_gpu`** is LibreHardwareMonitor's GPU support.
 - **`"auto"`**: on for AMD and Intel GPUs, and off when there's an NVIDIA GPU, which NVML reads instead.
@@ -401,11 +432,13 @@ triggers:
 | `logs\flight_YYYYMMDD.csv` | every 5 s: the key readings (kept 183 days, about 2.5 MB a day) |
 | `logs\rails_YYYYMMDD.csv` | 4 a second: rails, Vcore, SoC, CPU power and temperature (kept 7 days, about 24 MB a day); without a board sensor chip, once a second, the CPU's power and temperature |
 | `logs\programs_YYYYMMDD.csv` | every minute: each busy or big program's CPU time, memory, graphics memory and GPU share, a row per program (kept 183 days, about 2 MB a day); for a program of 1 GB or more, its biggest process and that process's command line (from 1.1.4). 1.0.7 wrote `cpu_YYYYMMDD.csv` (the CPU alone); it's still read |
-| `logs\disks_YYYYMMDD.csv` | every minute: each fixed drive's free and total GB, a row per drive (kept 183 days, about 100 KB a day for two drives) |
+| `logs\disks_YYYYMMDD.csv` | every minute: each fixed drive's free and total GB, a row per drive, and (from 1.6.0) the page file's size on the Windows drive's row (kept 183 days, about 100 KB a day for two drives) |
 | `logs\drives_YYYYMMDD.csv` | every hour: each drive's health, temperature, wear and error counts (kept 183 days) |
 | `logs\ups_YYYYMMDD.csv` | a UPS on USB (from 1.3.0): every 5 s, every second while it's on battery or anything's wrong: on battery, the wall voltage in, the voltage out, the load (% and W), the battery's charge, runtime and voltage, its flags (kept 183 days, about 1 MB a day) |
 | `logs\*.csv.gz` | the day logs above once they're two days old, packed to about a tenth of the size (from 1.1.0); read as before |
 | `state\ups_runtime.json` | a UPS on USB (from 1.5.0): its runtime at a full charge, by load in 25 W bands, a median a day (400 days) |
+| `state\ups_seen.json` | the UPS this PC has, for the next start (from 1.6.0): removed once it has been away a week |
+| `state\setup.json` | the PC's setup as last read, and its changes (from 1.6.0): the BIOS, the memory's speed, the graphics driver, Windows' build |
 | `logs\events_YYYYMMDD.jsonl` | the service's records, one JSON object a line (kept 183 days; from 1.2.0 packed into `.jsonl.gz` once they're 35 days old, older than the page reads) |
 | `state\status.json` | the status, every 30 s |
 | `state\sensors.json` | every sensor, with its minimum, maximum and average since the service started: every 5 s while the page is open, every 30 s otherwise (from 1.2.0) |
@@ -468,6 +501,8 @@ an hour either side of a moment).
   for SYSTEM and admins only. The installer moves aside a data folder anyone else made first, and the service never
   writes through a link.
 - **Notifications** are shown by Windows on this PC; nothing is sent anywhere.
+- **The PC's setup** (from 1.6.0) is read from the BIOS's own tables and the registry, and kept on the PC like the
+  rest: the board's and the memory modules' names, no serial numbers.
 - **Watching is reading only:** other processes are opened for their exit code and nothing more. HW Blackbox changes
   no settings and never blocks a shutdown.
 

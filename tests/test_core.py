@@ -885,10 +885,11 @@ class HardeningTest(TempData):
         lst = socket.socket()
         lst.bind(("127.0.0.1", 0))
         lst.listen(1)
-        port, stop = lst.getsockname()[1], threading.Event()
+        port, stop, conns = lst.getsockname()[1], threading.Event(), []
 
         def trickle():                  # answers, then a byte a second for ever
             conn, _ = lst.accept()
+            conns.append(conn)
             conn.recv(4096)
             conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 100000\r\n\r\n")
             while not stop.is_set():
@@ -906,6 +907,8 @@ class HardeningTest(TempData):
         finally:
             stop.set()
             lst.close()
+            for conn in conns:          # (not left for the collector to close, with a warning)
+                conn.close()
 
     def test_home_assistant_redirects_are_not_followed(self):
         import http.server
