@@ -445,6 +445,13 @@ def check(boot=None, now=None):
             f.write("\n")
         if bsod or dumps:
             f.write("\n" + bugcheck_text(bsod, dumps))
+        try:                                     # (1.6.0: the setup as last read, before this boot's look at it)
+            from . import setup
+            lines = setup.summary(setup.load().get("now"))
+            if lines:
+                f.write("\nTHE PC'S SETUP (as last read before it went off):\n  %s\n" % "\n  ".join(lines))
+        except Exception:
+            pass
         f.write("\nEVENT 6008 (unexpected shutdown):\n%s\n\n" % txt_6008)
         f.write("EVENT 41 (Kernel-Power, check BugcheckCode):\n%s\n\n" % txt_41)
         f.write("LAST SAMPLES BEFORE THE GAP (last %d rows):\n" % len(flight))

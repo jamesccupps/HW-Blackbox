@@ -267,6 +267,9 @@ class Agent:
                 offer = None
             if isinstance(st, dict):
                 self.notifier.check(st, age(paths.P.status), offer)
+                if self.notifier.weekly_due():           # (1.6.0: the week's summary, worked out once a week)
+                    from .dashboard import server
+                    self.notifier.weekly(server.week_lines())
         except Exception as e:
             if repr(e) != self.notify_error:
                 self.notify_error = repr(e)

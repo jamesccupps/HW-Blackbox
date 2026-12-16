@@ -17,6 +17,10 @@ which the agent now runs whether or not the page is open; updates.check: false i
 From 1.3.0, a UPS's switch to battery, the wall power coming back, and its battery running low (ups.py's notice): one
 of those every minute at most, not every 10 (a short outage is a switch and a return a few seconds apart).
 
+From 1.6.0: a version that's out and still not installed is told again every UPDATE_AGAIN (a laptop sat two
+releases behind for two weeks after its one notification), and once a week there's a summary of the week (weekly),
+when the week had something in it: power-offs, crashes, a drive that ran low, a UPS that wasn't read.
+
 A notification is Windows' own (a toast, in the notification center too), shown by Windows PowerShell for the app
 "HW Blackbox" (the installer registers that name, HKLM\SOFTWARE\Classes\AppUserModelId\HWBlackbox). Clicking it
 opens the page where it's explained."""
@@ -39,8 +43,11 @@ KINDS = collections.OrderedDict([
     ("hardware", "The hardware reported an error (the CPU, memory, PCIe) or a drive did"),
     ("problem", "Something stopped working: HW Blackbox's own parts, a server's port, the Windows drive filling up"),
     ("ups", "The UPS switched to battery, the wall power came back, or the UPS's battery is low"),
-    ("update", "A new version of HW Blackbox is out (once for each version)"),
+    ("update", "A new version of HW Blackbox is out (and again each week while it isn't installed)"),
+    ("weekly", "A summary of the week, once a week, when there's something in it (power-offs, crashes, a full drive)"),
 ])
+UPDATE_AGAIN = 7 * 86400         # seconds before a version that's still not installed is told again
+WEEK = 7 * 86400
 EVERY_KIND = 600                 # seconds between two of the same kind
 EVERY = {"ups": 60}              # ... or this, for these kinds
 PER_HOUR = 6
@@ -205,13 +212,46 @@ class Notifier:
         for k in lasting:
             if k not in told:
                 shown += self.announce("problem", on, "HW Blackbox: a problem", words[k], "overview")
+        told_at = self.seen.get("update_at") if new["update"] == self.seen.get("update") else None
         if new["update"] and new["update"] != self.seen.get("update"):
             shown += self.announce("update", on, "HW Blackbox %s is out" % new["update"],
                                    "You have %s. The page says what's new; Update installs it, keeping the settings and "
                                    "the history." % VERSION, "overview")
+            told_at = time.time()
+        elif new["update"] and isinstance(told_at, (int, float)) and time.time() - told_at >= UPDATE_AGAIN:
+            # (1.6.0: still not installed a week on: once more, and then each week)
+            shown += self.announce("update", on, "HW Blackbox %s is still waiting" % new["update"],
+                                   "You have %s. Settings on the page has Update: it keeps the settings and the "
+                                   "history." % VERSION, "settings")
+            told_at = time.time()
+        elif new["update"] and told_at is None:
+            told_at = time.time()             # (told before 1.6.0, which kept no time: the week starts now)
         # (what was told and is still there stays told: until 1.2.0 a restart of the agent forgot it, since this run
         # hadn't seen it last a minute yet, and the problem was told again a minute later)
-        self.seen = dict(new, problems=sorted(set(lasting) | {k for k in told if k in words}))
+        self.seen = dict(new, problems=sorted(set(lasting) | {k for k in told if k in words}),
+                         update_at=told_at if new["update"] else None, weekly_at=self.seen.get("weekly_at"))
+        self.save()
+        return shown
+
+    def weekly_due(self):
+        """Is the week's summary due? The first week starts at the first look (what happened before isn't news)."""
+        if self.seen is None:
+            return False
+        at = self.seen.get("weekly_at")
+        if not isinstance(at, (int, float)) or at > time.time() + 3600:
+            self.seen["weekly_at"] = time.time()
+            self.save()
+            return False
+        return time.time() - at >= WEEK
+
+    def weekly(self, lines):
+        """Show the week's summary (lines: diagnose.week_lines; none: a quiet week, nothing shown), and start the
+        next week."""
+        shown = []
+        if lines:
+            on = user_settings(self.folder)
+            shown = self.announce("weekly", on, "HW Blackbox: the last 7 days", "; ".join(lines)[:300], "diagnose")
+        self.seen["weekly_at"] = time.time()
         self.save()
         return shown
 

@@ -231,7 +231,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="hwblackbox", description="%s %s" % (NAME, VERSION),
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("command", choices=["service", "console", "agent", "open", "serve", "once", "status", "init",
-                                        "set", "update", "homeassistant", "ups"])
+                                        "set", "update", "homeassistant", "ups", "settings"])
     ap.add_argument("--off", action="store_true", help="(homeassistant) turn it off")
     ap.add_argument("--port", type=int, help="(serve) the port, instead of config.json's")
     ap.add_argument("items", nargs="*", help="(set) KEY=VALUE settings, KEY dotted: dashboard.port=9070")
@@ -285,6 +285,19 @@ def main(argv=None):
         from . import update
         return update.run(dry_run=args.dry_run, pretend=args.pretend_version, from_zip=args.from_zip,
                           sha256=args.sha256, staging=args.staging, wait=None if args.dry_run else wait)
+    if args.command == "settings":                     # (1.6.0: the page's Settings tab starts this, elevated)
+        from . import settingsmenu, update
+        update.no_quick_edit()
+        try:
+            code = settingsmenu.menu()
+        except (EOFError, KeyboardInterrupt):
+            print("\nNothing more was changed.")
+            code = 1
+        except OSError as e:
+            print("\nThe settings couldn't be written (%s): this needs an admin." % e)
+            code = 1
+        wait()
+        return code
     if args.command == "homeassistant":
         from . import homeassistant, update
         update.no_quick_edit()

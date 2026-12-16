@@ -36,7 +36,7 @@ import psutil
 
 from .. import NAME, VERSION, config, paths, poweroff, update, winapi
 from ..events import THROTTLE, WHEA_WORDS, disk_error, hardware_error, sleep_span, throttled_seconds
-from ..util import age, log_path, open_log, parse_iso, read_json, read_log_bytes
+from ..util import age, iso_at, log_path, now_iso, open_log, parse_iso, read_json, read_log_bytes, write_json
 
 APP = "hw-blackbox-dashboard"
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
@@ -64,7 +64,8 @@ FLIGHT = collections.OrderedDict([
 RAILS = ("v12_v", "v5_v", "v33_v", "vcore_v", "vsoc_v", "cpu_power_w", "cpu_temp_c")
 # records worth a line on the Events page (the rest are bulky or minute-by-minute)
 EVENT_KINDS = {"exit", "start", "winevent", "shutdown", "power", "session", "display", "taskbar", "port", "startup",
-               "stop", "error", "agent", "clock", "sensors", "power_off_report", "boot_part", "logs", "ups"}
+               "stop", "error", "agent", "clock", "sensors", "power_off_report", "boot_part", "logs", "ups",
+               "problem", "setup"}
 # a UPS's log (logs\ups_*.csv, 1.3.0) as chart columns: "ups:" and its column
 UPS = "ups:"
 UPS_COLS = collections.OrderedDict([
@@ -335,6 +336,76 @@ def disks():
     return out
 
 
+MY_MARKS = "milestones.json"            # in the user's own folder: [{"id", "at", "text"}]
+MARKS_MAX, MARK_CHARS = 200, 140
+
+
+def my_milestones():
+    """This page's user's own milestones (the Power tab's "Mark a change"), from their folder."""
+    folder = my_folder()
+    got = read_json(os.path.join(folder, MY_MARKS)) if folder else None
+    return [m for m in got if isinstance(m, dict) and isinstance(m.get("at"), str) and isinstance(m.get("text"), str)
+            and isinstance(m.get("id"), str)][:MARKS_MAX] if isinstance(got, list) else []
+
+
+def milestones(cfg=None):
+    """Every milestone, the oldest first: config.json's (typed by hand), this user's own ("mine": its id, so the page
+    can take it away again) and the PC's setup changes that count as one (a new BIOS, a different memory speed:
+    "auto"). Marked on the charts and the power-off list, and where "days without a power-off" counts from."""
+    from .. import setup
+    cfg = cfg or settings()
+    out = [{"at": m["at"], "text": str(m.get("text") or "")} for m in (cfg.get("dashboard") or {}).get("milestones") or []]
+    out += [{"at": m["at"], "text": m["text"], "mine": m["id"]} for m in my_milestones()]
+    try:
+        out += setup.marks()
+    except Exception:
+        pass
+    return sorted((m for m in out if epoch(m["at"]) is not None), key=lambda m: epoch(m["at"]))
+
+
+def post_milestone(body):
+    """Mark a change, now or at a time given (the user's own list, in their own folder)."""
+    folder = my_folder()
+    if not folder:
+        return {"error": "This user's folder isn't there yet: the service makes it at sign-in"}
+    text = " ".join(str(body.get("text") or "").split())[:MARK_CHARS]
+    if not text:
+        return {"error": "Say what changed"}
+    at = str(body.get("at") or "") or now_iso()
+    t = epoch(at)
+    if t is None or t > time.time() + 300:
+        return {"error": "That time isn't one (and a change can't be marked ahead of time)"}
+    mine = my_milestones()
+    if len(mine) >= MARKS_MAX:
+        return {"error": "That's %d marks: take some away first" % MARKS_MAX}
+    mine.append({"id": "%x" % int(time.time() * 1000), "at": iso_at(t), "text": text})
+    write_json(os.path.join(folder, MY_MARKS), mine, indent=1)
+    _cache.pop("power_stats", None)
+    return {"milestones": milestones()}
+
+
+def post_milestone_remove(body):
+    folder = my_folder()
+    if not folder:
+        return {"error": "This user's folder isn't there yet"}
+    mine = my_milestones()
+    left = [m for m in mine if m["id"] != str(body.get("id"))]
+    if len(left) == len(mine):
+        return {"error": "That mark isn't one of yours"}
+    write_json(os.path.join(folder, MY_MARKS), left, indent=1)
+    _cache.pop("power_stats", None)
+    return {"milestones": milestones()}
+
+
+def power_pattern():
+    """The power-offs as a pattern, and whether the last change stopped them (diagnose.power_stats), with its
+    sentences for the Power tab."""
+    from .. import diagnose
+    now = time.time()
+    st = diagnose.power_stats(power_offs(), milestones(), now)
+    return {"stats": st, "lines": diagnose.power_lines(st, now)} if st else None
+
+
 def api_overview(q):
     cfg = settings()
     st = read_json(paths.P.status)
@@ -355,11 +426,21 @@ def api_overview(q):
         "ha": {"enabled": bool(ha.get("enabled")), "entity": ha.get("entity")},
         "power_offs": cached("power_offs", 30, power_offs),
         "drives": (read_json(paths.P.drives) or {}).get("drives") or [],
-        "milestones": (cfg.get("dashboard") or {}).get("milestones") or [],
+        "milestones": milestones(cfg),
+        "power_pattern": cached("power_stats", 60, power_pattern),
+        "setup": cached("setup", 60, setup_view),
         "first_log": cached("first_log", 300, first_log_day),
         # (1.5.0: the UPS card's last 24 hours of the wall voltage)
         "ups_wall": cached("ups_wall", 60, ups_wall_day) if (st or {}).get("ups") else None,
     }
+
+
+def setup_view():
+    """The PC's setup as the service last read it, in lines (setup.py), with its latest changes."""
+    from .. import setup
+    s = setup.load()
+    return {"at": s.get("at"), "lines": setup.summary(s.get("now")), "changes": (s.get("changes") or [])[-10:]} \
+        if s.get("now") else None
 
 
 def ups_nominal():
@@ -552,7 +633,8 @@ def disk_meta(drive):
 
 
 def disk_rows(day):
-    """A day's rows [(epoch, drive, free GB, total GB)], parsed again only when the file has grown."""
+    """A day's rows [(epoch, drive, free GB, total GB, page file GB or None)], parsed again only when the file has
+    grown."""
     from ..disks import path_for, read_rows
     path = log_path(path_for(day))
     try:
@@ -563,7 +645,7 @@ def disk_rows(day):
     with _disk_lock:
         hit = _disk_files.get(name)
         if not hit or hit[0] != size:
-            hit = _disk_files[name] = (size, read_rows(path))
+            hit = _disk_files[name] = (size, read_rows(path, page=True))
             while len(_disk_files) > 10:
                 _disk_files.pop(next(iter(_disk_files)))
         return hit[1]
@@ -574,13 +656,42 @@ def disk_series(start, end):
     out = {}
     d = dt.date.fromtimestamp(start)
     while d <= dt.date.fromtimestamp(end):
-        for t, drive, free, _total in disk_rows(d):
+        for t, drive, free, _total, _page in disk_rows(d):
             if start <= t <= end:
                 ts, vals = out.setdefault(drive, ([], []))
                 ts.append(t)
                 vals.append(free)
         d += dt.timedelta(days=1)
     return out
+
+
+def page_series(start, end):
+    """[(t, the page file's GB)] for start <= t <= end (from 1.6.0's disks log)."""
+    out = []
+    d = dt.date.fromtimestamp(start)
+    while d <= dt.date.fromtimestamp(end):
+        out.extend((t, page) for t, _drive, _free, _total, page in disk_rows(d) if page is not None and start <= t <= end)
+        d += dt.timedelta(days=1)
+    return out
+
+
+def disk_low_spells(week, drive, limit, now):
+    """The Windows drive's stretches under `limit` in the last week (diagnose.disk_spells), each with what filled it
+    where that can be told: "page_grew" (GB the page file grew in the hour up to its lowest point) and "writers"
+    ([(program, MB)] that wrote the most in that hour, a GB at least)."""
+    from .. import diagnose
+    ts, vals = week.get(drive) or ([], [])
+    spells = diagnose.disk_spells(ts, vals, limit)
+    for s in spells[-6:]:
+        a, b = s["lowest_t"] - 3600, s["lowest_t"] + 60
+        pages = [p for _t, p in page_series(a, b)]
+        s["page_grew"] = round(max(pages) - pages[0], 1) if len(pages) > 1 else None
+        wrote = collections.Counter()
+        for r in program_rows(a, b):
+            if r[11] and r[2] not in ("(all)", "System interrupts"):
+                wrote[r[2]] += r[11]
+        s["writers"] = [(n, round(v)) for n, v in wrote.most_common(3) if v >= 1024]
+    return spells
 
 
 def logged_drives():
@@ -628,7 +739,8 @@ def program_rows(start, end):
     return rows
 
 
-METRICS = {"cpu": (3, "%"), "mem": (4, "MB"), "vram": (5, "MB"), "gpu": (6, "%")}    # (the row's field, the unit)
+# (the row's field, the unit; "write" from 1.6.0: what each program wrote in the minute)
+METRICS = {"cpu": (3, "%"), "mem": (4, "MB"), "vram": (5, "MB"), "gpu": (6, "%"), "write": (11, "MB")}
 
 
 def api_programs(q):
@@ -702,6 +814,8 @@ def api_programs(q):
             e["key"] = s["sum"]
         else:
             e["avg"], e["peak"], e["key"] = show(s["sum"] / s["minutes"]), show(s["peak"]), s["peak"]
+            if metric == "write":                # (an amount a minute: the leaders by all they wrote)
+                e["key"], e["total"] = s["sum"], round(s["sum"])
             e["now"] = show(s["last"]) if last_minute is not None and s["last_t"] >= last_minute - 1 else None
             e["change"] = show(s["last"] - s["first"])
         if metric == "cpu":
@@ -767,7 +881,8 @@ def diagnose_inputs(now=None):
                                 pass
                             continue
                         elif '"kind": "exit"' not in line and '"kind": "winevent"' not in line and \
-                                '"kind": "power"' not in line and '"kind": "ups"' not in line:
+                                '"kind": "power"' not in line and '"kind": "ups"' not in line and \
+                                '"kind": "problem"' not in line:
                             continue
                         try:
                             rec = json.loads(line)
@@ -780,7 +895,7 @@ def diagnose_inputs(now=None):
                             continue
                         if agent and rec.get("kind") == "display" and t >= day:
                             displays.append(t)
-                        elif not agent and rec.get("kind") in ("exit", "winevent", "power", "ups"):
+                        elif not agent and rec.get("kind") in ("exit", "winevent", "power", "ups", "problem"):
                             rec["t"] = t
                             ins = rec.get("inserts") or []
                             if rec.get("source") == "Application Error" and not rec.get("program") and len(ins) > 10:
@@ -798,8 +913,14 @@ def diagnose_inputs(now=None):
     while d <= dt.date.fromtimestamp(now):
         drive_rows.extend(drives.read_rows(drives.path_for(d)))
         d += dt.timedelta(days=1)
+    from .. import setup
+    from ..disks import system_drive
+    cfg, sysd = settings(), system_drive()
+    week = disk_series(now - 7 * 86400, now)
     return {"now": now, "status": read_json(paths.P.status) or {}, "status_age": age(paths.P.status),
-            "cfg": settings(), "sensors": sens.get("sensors") or [], "flight_t": list(ts),
+            "disk_week": week, "system_drive": sysd, "setup": setup.load(), "milestones": milestones(cfg),
+            "disk_spells": disk_low_spells(week, sysd, cfg.get("disk_warn_gb") or 10, now),
+            "cfg": cfg, "sensors": sens.get("sensors") or [], "flight_t": list(ts),
             "flight": {c: [None if v != v else v for v in vals] for c, vals in flight.items()},
             "programs": program_rows(day, now), "power_offs": power_offs(), "records": records,
             "displays": displays, "watched_mem": watched, "drives": read_json(paths.P.drives) or {},
@@ -828,6 +949,12 @@ def sleep_battery(records, edge=900):
 def diagnose_now():
     from .. import diagnose
     return diagnose.run(diagnose_inputs())
+
+
+def week_lines():
+    """The last 7 days in a few short lines, for the weekly notification (diagnose.week_lines); [] for a quiet week."""
+    from .. import diagnose
+    return diagnose.week_lines(diagnose.Inputs(diagnose_inputs()))
 
 
 def api_rails(q):
@@ -997,7 +1124,34 @@ def api_events(q):
                 continue
         d += dt.timedelta(days=1)
     out.sort(key=lambda e: e["t"])
+    out = merge_brief_ports(out)
     return {"events": out[-limit:], "hours": hours, "total": len(out), "start": cutoff, "end": min(upto, now)}
+
+
+BRIEF_PORT_S = 600             # a port opened and closed again within this is one line on the Events tab
+
+
+def merge_brief_ports(events):
+    """A port that a program opened and closed again within BRIEF_PORT_S, as one line at its closing ("... was open
+    for 45 s") instead of two (1.6.0): a PC used for development opens and closes local ports all day, and they
+    crowded everything else out of the list. events: described records, the oldest first."""
+    opened, drop = {}, set()
+    for i, e in enumerate(events):
+        rec = e.get("rec") or {}
+        if e.get("kind") != "port" or rec.get("event") not in ("open", "closed"):
+            continue
+        key = (rec.get("addr"), rec.get("exe"), rec.get("pid"))
+        if rec["event"] == "open":
+            opened[key] = i
+        elif key in opened:
+            j = opened.pop(key)
+            secs = e["t"] - events[j]["t"]
+            if 0 <= secs <= BRIEF_PORT_S:
+                drop.add(j)
+                holder = "%s%s" % (rec.get("exe"), " (%s)" % rec["app"] if rec.get("app") else "")
+                e["text"] = "Port %s was open for %s: %s" % (rec.get("addr"), human_secs(secs), holder)
+                e["brief"] = True
+    return [e for i, e in enumerate(events) if i not in drop]
 
 
 def api_programs_at(q):
@@ -1280,9 +1434,21 @@ def describe(rec, t, src="service", agent=None):
         text = "Packed %s old day logs into .csv.gz (a tenth of the size; read as before)" % rec.get("files")
     elif k == "ups":
         text, level = describe_ups(rec)
+    elif k == "problem":                                     # (1.6.0: what HW Blackbox said, and when)
+        if rec.get("event") == "over":
+            secs = rec.get("for_s")
+            text = "Problem over%s: %s" % (" after %s" % human_secs(secs) if isinstance(secs, (int, float)) else "",
+                                           rec.get("text") or "?")
+        else:
+            text, level = "Problem: %s" % (rec.get("text") or "?"), "bad"
+    elif k == "setup":                                       # (1.6.0: the PC's setup, setup.py)
+        if rec.get("event") == "changed":
+            text, level = rec.get("text") or "The PC's setup changed", "warn"
+        else:
+            text = "The PC's setup, recorded: %s" % "; ".join(rec.get("lines") or [])
     group = {"exit": "apps", "start": "apps", "taskbar": "apps", "display": "apps", "session": "sessions",
              "winevent": "windows", "shutdown": "power", "power": "power", "port": "ports", "clock": "power",
-             "power_off_report": "power", "ups": "power"}.get(k, "monitor")
+             "power_off_report": "power", "ups": "power", "setup": "hardware"}.get(k, "monitor")
     # (1001 is also Windows Error Reporting's id for an app's report: by its source here)
     if k == "winevent" and (rec.get("id") in (41, 6008, 12, 13, 1074, 506, 507) or rec.get("source") in (
             "Microsoft-Windows-Power-Troubleshooter", "BugCheck", "Microsoft-Windows-WER-SystemErrorReporting")):
@@ -1318,7 +1484,13 @@ def describe_ups(rec):
     if ev == "not answering":
         if rec.get("laptop"):                                 # (1.5.1: on a laptop, mostly an undock)
             return "The UPS is no longer connected over USB: the laptop was undocked, or its cable came out", "info"
+        if rec.get("listed"):                                 # (1.6.0: Windows still lists it)
+            return "The UPS stopped answering over USB, though it's still connected", "warn"
+        if rec.get("listed") is False:
+            return "The UPS is no longer read: its USB cable was unplugged, or it was turned off", "warn"
         return "The UPS stopped answering over USB (its cable, or it was turned off)", "warn"
+    if ev == "forgotten":
+        return "The UPS hasn't been seen for a week: HW Blackbox no longer expects it", "info"
     if ev == "on battery":
         if rec.get("already"):
             return "The UPS was on battery when HW Blackbox started%s" % (": " + left if left else ""), "bad"
@@ -1496,7 +1668,17 @@ def api_settings(q):
             "toasts": "own" if notify.app_id() == notify.AUMID else "powershell",
             "ha": {"enabled": bool(ha.get("enabled")), "entity": ha.get("entity"),
                    "result": st.get("ha") if isinstance(st.get("ha"), dict) else None},
-            "updates": bool((cfg.get("updates") or {}).get("check", True))}
+            "updates": bool((cfg.get("updates") or {}).get("check", True)),
+            "config": settings_view(cfg)}
+
+
+def settings_view(cfg):
+    """The service's settings the page shows (read only: they're changed in a window of their own, as admin)."""
+    from .. import settingsmenu
+    try:
+        return settingsmenu.view(cfg)
+    except Exception:
+        return None
 
 
 def post_notify_setting(body):
@@ -1523,6 +1705,11 @@ def post_notify_test(body):
 POSTS = {"/api/update/install": lambda body: update.launch(),
          "/api/settings/notify": post_notify_setting,
          "/api/notify/test": post_notify_test,
+         # (1.6.0) the user's own marks, in their own folder; and the settings, changed in a window of their own
+         "/api/milestones/add": post_milestone,
+         "/api/milestones/remove": post_milestone_remove,
+         "/api/settings/change": lambda body: update.launch_elevated(
+             "settings", "the settings", "change them with: python -m hwblackbox settings, as admin"),
          "/api/homeassistant/setup": lambda body: update.launch_elevated(
              "homeassistant", "the Home Assistant setup", "set it up with: python -m hwblackbox homeassistant, as admin"),
          "/api/homeassistant/off": lambda body: update.launch_elevated(

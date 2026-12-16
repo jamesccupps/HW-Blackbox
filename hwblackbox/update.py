@@ -174,7 +174,8 @@ def launch():
 
 
 # the commands the page may start elevated (fixed: nothing from a request goes into one)
-ELEVATED = {"update": "update", "homeassistant": "homeassistant", "homeassistant-off": "homeassistant --off"}
+ELEVATED = {"update": "update", "homeassistant": "homeassistant", "homeassistant-off": "homeassistant --off",
+            "settings": "settings"}
 
 
 def launch_elevated(name, what, otherwise):

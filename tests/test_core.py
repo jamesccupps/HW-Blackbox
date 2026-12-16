@@ -1881,7 +1881,8 @@ class NewIn110Test(TempData):
         n2 = notify.Notifier(folder, 9070, send=lambda *a: sent.append(a), clock=lambda: now[0])
         self.assertEqual(n2.check(st), [])
         self.assertEqual(notify.user_settings(folder), {"power_off": True, "crash": True, "hardware": False,
-                                                         "problem": True, "ups": True, "update": True})
+                                                         "problem": True, "ups": True, "update": True,
+                                                         "weekly": True})
         with self.assertRaises(ValueError):
             notify.save_setting(folder, "anything", True)
         with self.assertRaises(ValueError):
@@ -3654,7 +3655,8 @@ class NewIn151Test(TempData):
                                                                     "the UPS's USB cable came out"))
                 self.assertTrue(c["seen"][0].startswith("Now: not connected since "))
             else:
-                self.assertEqual((c["level"], c["summary"]), ("warn", "Example Model 1500 isn't answering over USB"))
+                self.assertEqual((c["level"], c["summary"]), ("warn", "Example Model 1500 isn't being read: its USB "
+                                                                      "cable is unplugged, or it's turned off"))
         # a laptop started undocked: the week's records, no UPS in this run
         c = diagnose.check_ups(diagnose.Inputs({"now": now[0], "status": {}, "records": [
             dict(lost, t=now[0] - 3600)]}))

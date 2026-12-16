@@ -676,14 +676,15 @@ class UpsWatch:
     """The UPS, for the service: its threads, its log, its records, and what the status and the page show."""
 
     def __init__(self, jrnl, keep_days, finder=find, clock=time.time, portable=None, lost_problem_s=LOST_PROBLEM_S,
-                 lister=listed, seen_path=None):
+                 lister=None, seen_path=None):
         from .sensors import CsvLogger
         self.jrnl = jrnl
         self.keep_days = keep_days
         self.finder = finder
         self.clock = clock
         self.lost_problem_s = lost_problem_s    # (0: a UPS that doesn't answer is never a problem)
-        self.lister = lister
+        # (does Windows still list a UPS: asked of Windows only when the UPS itself is found there)
+        self.lister = lister or (listed if finder is find else (lambda: None))
         self.seen_path = seen_path              # state\ups_seen.json: the UPS this PC has, for the next run (None: none)
         self.remembered = self._load_seen()
         self.lost_listed = None                 # while lost: does Windows still list it (None: not known)

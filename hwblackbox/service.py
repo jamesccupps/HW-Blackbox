@@ -124,6 +124,7 @@ class Service:
         if self.ups:
             self.ups.start(self.stop)                      # (a UPS on USB: looked for, then read every few seconds)
         threading.Thread(target=self._pack_logs, name="logs-pack", daemon=True).start()
+        threading.Thread(target=self._setup_check, name="setup", daemon=True).start()
         threading.Thread(target=self._watch_loop, name="watcher", daemon=True).start()
         threading.Thread(target=self._supervise, name="supervisor", daemon=True).start()
         host.stop.wait()
@@ -159,6 +160,19 @@ class Service:
                     self.jrnl.write("logs", {"event": "packed", "files": n})
             except Exception as e:
                 self.error("packing the logs", e)
+
+    def _setup_check(self):
+        """The PC's setup (the BIOS's version, the memory's speed, the graphics driver, Windows' build), read a minute
+        after the start and every 6 hours: a change is a record, and a mark on the charts (setup.py, 1.6.0). After
+        the power-off check, whose report gives the setup as it was before this boot."""
+        from . import setup
+        wait = 60
+        while not self.stop.wait(wait):
+            wait = 6 * 3600
+            try:
+                setup.check(self.jrnl)
+            except Exception as e:
+                self.error("the PC's setup", e)
 
     def _poweroff_check(self):
         """On a thread of its own from the start: a sensor library that's slow to open after a power loss mustn't
@@ -298,6 +312,8 @@ class Service:
         for k in config.LIVE:
             if k in new:
                 self.cfg[k] = new[k]
+        if self.ups:                             # (how long an unread UPS may go before it's a problem: live too)
+            self.ups.lost_problem_s = 60.0 * (new.get("ups") or {}).get("lost_problem_min", 10)
         self.cfg["error"] = new.get("error")
         t, c = time.time(), sum(self.me.cpu_times()[:2])
         if t - self.cpu_mark[0] >= 20:
