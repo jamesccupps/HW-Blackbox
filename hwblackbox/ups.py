@@ -515,17 +515,6 @@ def fmt_secs(s):
     return "%d h %02d min" % (s // 3600, (s % 3600) // 60)
 
 
-def fmt_long(s):
-    """A length of time in one coarse unit ("12 min", "3 h", "2 days"): for a problem's words, which a notification
-    knows by them with the number taken out, and which shouldn't change every second."""
-    s = max(0.0, s)
-    if s < 3600:
-        return "%d min" % (s // 60)
-    if s < 2 * 86400:
-        return "%d h" % (s // 3600)
-    return "%d days" % (s // 86400)
-
-
 # the wall voltage (1.5.0) --------------------------------------------------------------------------------------------
 
 def wall_range(nominal=None, reading=None):
@@ -781,7 +770,7 @@ class UpsWatch:
 
     def laptop(self):
         """A laptop or a tablet (its firmware's power role, asked once). There the UPS is usually on the dock, and goes
-        away with it at every undock: that's not a fault, so it isn't a warning (1.5.1)."""
+        away with it at every undock: that's not a fault, so it isn't a warning (1.6.0)."""
         if self._portable is None:
             from . import winapi
             self._portable = bool(winapi.is_portable())
@@ -1103,8 +1092,9 @@ class UpsWatch:
         if not self.answering():
             lost, now = self.lost_at, self.clock()
             if lost and self.lost_problem_s and now - lost >= self.lost_problem_s and not self.laptop():
-                return ["The UPS isn't being read: %s (for %s). A power-off now would have no UPS reading" % (
-                    self.lost_why(), fmt_long(now - lost))]
+                # (since when, not for how long: a problem is known by its words, and "10 min" becomes "3 h")
+                return ["The UPS isn't being read: %s (since %s). A power-off now would have no UPS reading" % (
+                    self.lost_why(), dt.datetime.fromtimestamp(lost).strftime("%d %b %H:%M").lstrip("0"))]
             return []
         r = self.reading
         flags, out = set(flag_words(r)), []

@@ -36,7 +36,7 @@ import psutil
 
 from .. import NAME, VERSION, config, paths, poweroff, update, winapi
 from ..events import THROTTLE, WHEA_WORDS, disk_error, hardware_error, sleep_span, throttled_seconds
-from ..util import age, iso_at, log_path, now_iso, open_log, parse_iso, read_json, read_log_bytes, write_json
+from ..util import age, iso_at, log_path, open_log, parse_iso, read_json, read_log_bytes, write_json
 
 APP = "hw-blackbox-dashboard"
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
@@ -371,8 +371,11 @@ def post_milestone(body):
     text = " ".join(str(body.get("text") or "").split())[:MARK_CHARS]
     if not text:
         return {"error": "Say what changed"}
-    at = str(body.get("at") or "") or now_iso()
-    t = epoch(at)
+    at = body.get("at")
+    if isinstance(at, (int, float)) and not isinstance(at, bool):
+        t = float(at) if math.isfinite(at) and at > 0 else None
+    else:
+        t = epoch(str(at)) if at else time.time()
     if t is None or t > time.time() + 300:
         return {"error": "That time isn't one (and a change can't be marked ahead of time)"}
     mine = my_milestones()
@@ -1482,7 +1485,7 @@ def describe_ups(rec):
                                            "; it switches to battery below %s V or above %s V" % tuple(tv)
                                            if all(tv) else ""), "info")
     if ev == "not answering":
-        if rec.get("laptop"):                                 # (1.5.1: on a laptop, mostly an undock)
+        if rec.get("laptop"):                                 # (1.6.0: on a laptop, mostly an undock)
             return "The UPS is no longer connected over USB: the laptop was undocked, or its cable came out", "info"
         if rec.get("listed"):                                 # (1.6.0: Windows still lists it)
             return "The UPS stopped answering over USB, though it's still connected", "warn"

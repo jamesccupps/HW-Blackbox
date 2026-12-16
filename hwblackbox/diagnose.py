@@ -90,7 +90,14 @@ GROWN_MB = 1024                 # a program's memory up by this much in a day, a
 
 def when(t, now):
     d = dt.datetime.fromtimestamp(t)
-    return d.strftime("%H:%M") if now - t < 20 * 3600 else "%s %d %s" % (d.strftime("%a"), d.day, d.strftime("%b %H:%M"))
+    return d.strftime("%H:%M") if 0 <= now - t < 20 * 3600 else "%s %d %s" % (d.strftime("%a"), d.day,
+                                                                             d.strftime("%b %H:%M"))
+
+
+def day_of(t):
+    """A day, for a time ahead: "Fri 23 Jan"."""
+    d = dt.datetime.fromtimestamp(t)
+    return "%s %d %s" % (d.strftime("%a"), d.day, d.strftime("%b"))
 
 
 def span(seconds):
@@ -152,7 +159,7 @@ def power_stats(power_offs, milestones, now):
     times = [t for t, _g in offs]
     gaps = sorted(b - a for a, b in zip(times, times[1:]))
     out = {"n": len(times), "first": times[0], "last": times[-1], "since_last_s": now - times[-1],
-           "gaps_s": [gaps[0], gaps[len(gaps) // 2], gaps[-1]] if gaps else None,
+           "gaps_s": [gaps[0], statistics.median(gaps), gaps[-1]] if gaps else None,
            "back_fast": sum(1 for _t, g in offs if g is not None and g <= 120), "change": None}
     marks = []
     for m in milestones or []:
@@ -189,7 +196,10 @@ def power_lines(st, now):
     """power_stats in sentences, for Diagnose and the Power tab: [the pattern, the last change]."""
     if not st:
         return []
-    days = lambda s: "%d day%s" % (round(s / DAY), "" if round(s / DAY) == 1 else "s") if s >= 1.5 * DAY else span(s)  # noqa: E731
+    def days(s):                                     # ("11 days", "1 day", "5 h", "40 min")
+        if s >= 0.95 * DAY:
+            return "%d day%s" % (round(s / DAY), "" if round(s / DAY) == 1 else "s")
+        return "%d h" % round(s / 3600) if s >= 2 * 3600 else span(s)
     lines = []
     if st["n"] >= 2 and st.get("gaps_s"):
         lo, mid, hi = st["gaps_s"]
@@ -208,7 +218,7 @@ def power_lines(st, now):
                          "without one would happen by luck %s%s" % (
                              what, days(ch["clean_s"]), days(ch["mean_gap_s"]), luck_text(ch["luck"]),
                              ": it looks like it worked" if sure else
-                             ": not long enough to tell yet. By %s it would be 1 in 20" % when(ch["sure_at"], now)))
+                             ": not long enough to tell yet. By %s it would be 1 in 20" % day_of(ch["sure_at"])))
         elif ch.get("clean_s") is not None:
             lines.append("Since the last change, %s: %s without one (too few before it to say how long is long enough)"
                          % (what, days(ch["clean_s"])))
@@ -600,7 +610,7 @@ def check_ups(x):
                       "wall power sags (a big appliance starting on the same circuit, or the wiring): the Events tab "
                       "has each, with the wall voltage just before it.")
     if u and not u.get("answering") and u.get("laptop"):
-        # (1.5.1: a laptop's UPS is on its dock, and goes away at every undock: not a fault)
+        # (1.6.0: a laptop's UPS is on its dock, and goes away at every undock: not a fault)
         summary = "Not connected now: the laptop is undocked, or the UPS's USB cable came out"
     elif u and not u.get("answering"):
         level, summary = "warn", "%s isn't being read: %s" % (name, "it's connected, but doesn't answer" if u.get("listed")
@@ -1429,7 +1439,7 @@ def check_disk(x):
                 drive, when(worst["lowest_t"], x.now), worst["lowest"], free)
             advice.insert(0, "A drive that runs out makes programs fail and Windows unstable (see Programs crashing). "
                              "What filled it is above where it could be told; the chart shows when.")
-        elif level == "ok":
+        elif level != "bad":
             level = "warn"
             summary = "%s was down to %.1f GB free %s; %.0f GB free now" % (
                 drive, worst["lowest"], when(worst["lowest_t"], x.now), free)

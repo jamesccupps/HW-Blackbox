@@ -115,7 +115,7 @@ checks every file against. More options are under [Install, in detail](#install-
   reports them, with the seconds before; so are a low battery, an overload, the UPS raising or lowering a sagging or
   high wall voltage (AVR), and its self-tests. Each power-off report says what the UPS said up to the cut, and what its
   battery reads after the boot: drained and charging means it ran on battery; full and resting means it didn't, and
-  the power was lost inside the PC. On a laptop (from 1.5.1) a UPS that goes away is "not connected", not a warning:
+  the power was lost inside the PC. On a laptop (from 1.6.0) a UPS that goes away is "not connected", not a warning:
   it's usually on the dock, and leaves with it at every undock.
 - **The wall voltage** (from 1.5.0), as the UPS measures it. A UPS passes the wall's voltage straight through until
   it leaves the UPS's own window (on a CyberPower CP1500, below 103 V or above 135 V), so its readings are the wall's.
@@ -219,7 +219,7 @@ To remove it too, delete that folder, or from an elevated PowerShell in the rele
 From 1.0.10 on, HW Blackbox updates itself from the page:
 - Once a day the session agent asks GitHub for the latest release, whether or not the page is open (until 1.2.0,
   only while it was). When there's a newer one, a Windows notification says so, once for each version, and the top
-  of the page says so, with **What's new** (the release's page) and **Update**. **Settings → Updates** (from 1.5.1)
+  of the page says so, with **What's new** (the release's page) and **Update**. **Settings → Updates** (from 1.6.0)
   says which version this is, when GitHub was last asked and what it said, with **Check for updates** and, when
   there's a newer one, **Update**; clicking the version at the top of the page goes there and asks. The Overview's
   Service card also says when it last asked, with **check now**.

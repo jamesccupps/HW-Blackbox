@@ -12,6 +12,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hwblackbox import config, paths  # noqa: E402
 
+DAY = 86400
+
 
 class TempData(unittest.TestCase):
     def setUp(self):
@@ -3622,8 +3624,8 @@ class NewIn150Test(TempData):
             self.assertIn(bit, page)
 
 
-class NewIn151Test(TempData):
-    """1.5.1: Settings → Updates, with "Check for updates" (until then only a small "check now" on the Overview's
+class NewIn160UpdatesTest(TempData):
+    """1.6.0: Settings → Updates, with "Check for updates" (until then only a small "check now" on the Overview's
     Service card asked GitHub, and a release out that morning wasn't offered until the next day's look), and the
     header's version a link to it; and on a laptop, a UPS that goes away with the dock isn't a warning."""
 
@@ -3683,6 +3685,542 @@ class NewIn151Test(TempData):
         self.assertIn("renderUpd();", updates)
         self.assertIn(">Check for updates</button>", page)
         self.assertIn("Update to ${esc(off.version)}</button>", page)
+
+
+class NewIn160Test(TempData):
+    """1.6.0, from two weeks of 1.5.0's own logs (the 2026-12-16 review): a UPS that isn't read is a problem and is
+    remembered; an almost-full drive, the other drives, the page file and who wrote; the PC at a crash; problems as
+    records; the power-offs' pattern and the last change; the PC's setup; the user's own marks; the settings' window;
+    the week's summary and the update told again; the light look."""
+
+    def setUp(self):
+        super().setUp()
+        from hwblackbox.dashboard import server
+        server._cache.clear()
+
+    # the UPS ----------------------------------------------------------------------------------------------------
+
+    def ups_watch(self, dev, now, **more):
+        import threading
+        from hwblackbox import ups
+        rec = Recorder()
+        more.setdefault("portable", False)
+        more.setdefault("lister", lambda: False)
+        w = ups.UpsWatch(rec, 30, finder=lambda: None if dev.gone else dev, clock=lambda: now[0],
+                         seen_path=os.path.join(paths.P.state, "ups_seen.json"), **more)
+        self.addCleanup(w.logger.close)
+        w._connect(threading.Event())
+        return w, rec
+
+    def test_a_ups_that_isnt_read_is_a_problem(self):
+        # 2026-12-12: 16 hours with its USB cable out, and only a line on the Events tab. A power-off then has no UPS
+        # reading, which is what the UPS is read for.
+        from hwblackbox import notify, ups
+        dev, now = FakeUps(), [1765000000.0]
+        w, rec = self.ups_watch(dev, now)
+        self.assertEqual(w.problems(), [])
+        dev.gone = True
+        now[0] += 5
+        w._lost("the UPS stopped answering (1167)")
+        lost = rec.recs[-1]
+        self.assertEqual((lost["event"], lost["listed"]), ("not answering", False))
+        self.assertEqual(w.problems(), [])                        # (not at once: a cable moved to another port)
+        now[0] += 600
+        first = w.problems()
+        since = dt.datetime.fromtimestamp(1765000005.0).strftime("%d %b %H:%M").lstrip("0")
+        self.assertEqual(first, ["The UPS isn't being read: its USB cable is unplugged, or it's turned off (since %s). "
+                                 "A power-off now would have no UPS reading" % since])
+        now[0] += 3 * 86400
+        self.assertEqual(notify.problem_key(first[0]), notify.problem_key(w.problems()[0]))    # (told once)
+        self.assertFalse(w.view()["listed"])
+        # the next run (the service restarted with the cable still out) takes it up again
+        now2 = [now[0] + 60]
+        w2, rec2 = self.ups_watch(dev, now2)
+        self.assertIsNone(w2.state_word())
+        w2._still_lost(now2[0] - 30)                              # (too soon after the start: it may yet be found)
+        self.assertIsNone(w2.state_word())
+        w2._still_lost(now2[0] - ups.REMEMBER_AFTER)
+        self.assertEqual(w2.state_word(), "not answering")
+        self.assertEqual(w2.view()["model"], "Model 1500")
+        self.assertIn("isn't being read", w2.problems()[0])
+        # plugged back in: connected, with how long it was away, and no problem
+        dev.gone = False
+        import threading
+        w2._connect(threading.Event())
+        self.assertEqual(rec2.recs[-1]["event"], "connected")
+        self.assertGreater(rec2.recs[-1]["after_s"], 3 * 3600)
+        self.assertEqual(w2.problems(), [])
+        # gone for a week: no longer expected
+        dev.gone = True
+        w2._lost("the UPS stopped answering (1167)")
+        now2[0] += ups.FORGET_S + 1
+        w2._still_lost(0)
+        self.assertEqual(rec2.recs[-1]["event"], "forgotten")
+        self.assertIsNone(w2.state_word())
+        self.assertFalse(os.path.exists(os.path.join(paths.P.state, "ups_seen.json")))
+
+    def test_a_ups_listed_but_silent_a_laptops_and_the_setting(self):
+        dev, now = FakeUps(), [1765000000.0]
+        w, rec = self.ups_watch(dev, now, lister=lambda: True)
+        dev.gone = True
+        w._lost("the UPS stopped answering (31)")
+        now[0] += 700
+        self.assertIn("it's connected, but doesn't answer", w.problems()[0])
+        from hwblackbox.dashboard.server import describe_ups
+        self.assertEqual(describe_ups(rec.recs[-1])[0], "The UPS stopped answering over USB, though it's still connected")
+        for more in ({"portable": True}, {"lost_problem_s": 0}):
+            dev2 = FakeUps()
+            w2, _rec = self.ups_watch(dev2, now, **more)
+            dev2.gone = True
+            w2._lost("the UPS stopped answering (1167)")
+            now[0] += 5000
+            self.assertEqual(w2.problems(), [], more)
+
+    def test_one_missed_report_isnt_the_ups_gone(self):
+        from unittest import mock
+        from hwblackbox import ups
+        d = ups.Device.__new__(ups.Device)
+        d.h, d.length = 1, {ups.HIDP_FEATURE: 8}
+        calls = []
+
+        class Hid:
+            @staticmethod
+            def HidD_GetFeature(h, buf, n):
+                calls.append(1)
+                return len(calls) >= 3                              # (the third ask is answered)
+        with mock.patch.object(ups, "_lib", return_value=Hid), mock.patch.object(ups.time, "sleep"), \
+                mock.patch.object(ups.ctypes, "get_last_error", return_value=1167):
+            self.assertIsNotNone(d.get_feature(15))
+            self.assertEqual(len(calls), 3)
+            calls.clear()
+            Hid.HidD_GetFeature = staticmethod(lambda h, buf, n: calls.append(1) and False)
+            with self.assertRaises(ups.Gone) as gone:
+                d.get_feature(15)
+            self.assertEqual((len(calls), gone.exception.report, gone.exception.code), (ups.READ_TRIES, 15, 1167))
+
+    def test_diagnose_counts_the_times_the_ups_wasnt_read(self):
+        from hwblackbox import diagnose
+        now = 1765000000.0
+        recs = [{"kind": "ups", "event": "not answering", "t": now - 5 * DAY},
+                {"kind": "ups", "event": "connected", "t": now - 5 * DAY + 3 * 3600},
+                {"kind": "ups", "event": "not answering", "t": now - 2 * DAY},
+                {"kind": "ups", "event": "connected", "t": now - 2 * DAY + 16 * 3600},
+                {"kind": "ups", "event": "not answering", "laptop": True, "t": now - DAY}]
+        x = diagnose.Inputs({"now": now, "status": {"ups": {"answering": True, "model": "Model 1500"}}, "records": recs})
+        c = diagnose.check_ups(x)
+        self.assertEqual(c["level"], "ok")
+        line = [s for s in c["seen"] if s.startswith("Not read for")][0]
+        self.assertIn("Not read for 19 h in the last 7 days, 2 times (the longest: 16 h", line)
+        self.assertIn("the UPS not read for 19 h", diagnose.week_lines(x))
+        # now: which of the two it is
+        x = diagnose.Inputs({"now": now, "status": {"ups": {"answering": False, "model": "Model 1500", "listed": True}}})
+        self.assertEqual(diagnose.check_ups(x)["summary"], "Model 1500 isn't being read: it's connected, but doesn't "
+                                                           "answer")
+
+    # the drives ---------------------------------------------------------------------------------------------------
+
+    def test_almost_full_the_other_drives_and_what_filled_it(self):
+        from hwblackbox import disks, notify
+        w = disks.DiskWatch(Recorder(), 183)
+        sysd, now = disks.system_drive(), time.time()
+        cfg = {"disk_warn_gb": 10, "disk_drop_gb": 10, "disk_full_gb": 2, "disk_warn_other_gb": 5}
+
+        def look(now_, history=(), at=now):
+            w.now = now_
+            w.history.clear()
+            w.history.extend(history)
+            return w.problems(cfg, at)
+        low = look({sysd: (9.5, 465.0)})
+        full = look({sysd: (0.2, 465.0)})
+        self.assertEqual(low, ["%s has only 9.5 GB free" % sysd])
+        self.assertEqual(full, ["%s is almost full: 0.2 GB free. Programs fail when it runs out" % sysd])
+        self.assertNotEqual(notify.problem_key(low[0]), notify.problem_key(full[0]))     # (so it's told again)
+        # another drive with nothing left; a small one (a recovery partition) isn't judged; 0 turns it off
+        self.assertEqual(look({sysd: (50.0, 465.0), "X:": (2.7, 931.5), "Y:": (0.1, 0.5)}), ["X: has only 2.7 GB free"])
+        cfg["disk_warn_other_gb"] = 0
+        self.assertEqual(look({sysd: (50.0, 465.0), "X:": (2.7, 931.5)}), [])
+        # filling up fast: the page file grew (Windows' own, when programs ask for more memory than there is)
+        w.page_gb = 30.0
+        fast = look({sysd: (31.8, 465.0)}, [(now - 3000, 46.0, 20.0), (now, 31.8, 30.0)])
+        self.assertTrue(fast[0].endswith("The page file grew by 10.0 GB: programs are asking for more memory than the "
+                                         "PC has"), fast)
+        # ... or the program that wrote the most; said once per spell, whoever leads later (a problem is its words)
+        w.fast = w.cause = None
+        w.page_gb = 20.0
+        w.writers = lambda seconds, n, least: [("builder.exe", 12400.0)]
+        fast = look({sysd: (31.8, 465.0)}, [(now - 3000, 46.0, 20.0), (now, 31.8, 20.0)])
+        self.assertTrue(fast[0].endswith(". builder.exe wrote the most: 12.1 GB"), fast)
+        w.writers = lambda seconds, n, least: [("other.exe", 99000.0)]
+        again = look({sysd: (30.8, 465.0)}, [(now - 3000, 46.0, 20.0), (now, 30.8, 20.0)])
+        self.assertIn("builder.exe wrote the most", again[0])
+        self.assertEqual(notify.problem_key(fast[0]), notify.problem_key(again[0]))
+        # the log's fifth column, and logs from before it
+        w.drives, w.listed = [sysd], time.time()
+        w.sample()
+        rows = disks.read_rows(disks.path_for(dt.date.today()), page=True)
+        self.assertEqual(len(rows[-1]), 5)
+        self.assertIsInstance(rows[-1][4], float)
+        self.assertEqual(len(disks.read_rows(disks.path_for(dt.date.today()))[-1]), 4)
+        old = os.path.join(paths.P.logs, "disks_20261201.csv")
+        with open(old, "w", encoding="utf-8") as f:
+            f.write("timestamp,drive,free_gb,total_gb\n2026-12-01T10:00:00-05:00,%s,40.0,465.0\n" % sysd)
+        self.assertEqual(disks.read_rows(old, page=True)[0][2:], (40.0, 465.0, None))
+
+    def test_diagnose_looks_at_the_week_of_the_drive(self):
+        # 2026-12-12: the Windows drive at 0.2 GB free, two programs crashed in that second; four days later Diagnose
+        # read "34 GB free", and listed the two crashes with no word of the drive
+        from hwblackbox import diagnose
+        now = 1765000000.0
+        low_t = now - 4 * DAY
+        ts = [now - 5 * DAY + 60 * i for i in range(0, 7200, 5)]
+        vals = [0.2 if abs(t - low_t) < 150 else 6.0 if abs(t - low_t) < 6 * 3600 else 34.0 for t in ts]
+        self.assertEqual(diagnose.disk_spells([1, 2, 3], [20, 20, 20], 10), [])
+        spells = diagnose.disk_spells(ts, vals, 10)
+        self.assertEqual(len(spells), 1)
+        self.assertEqual(spells[0]["lowest"], 0.2)
+        self.assertAlmostEqual(spells[0]["under_s"], 12 * 3600, delta=900)
+        spells[0].update(page_grew=18.3, writers=[("builder.exe", 5000)])
+        d = {"now": now, "system_drive": "C:", "cfg": {"disk_warn_gb": 10},
+             "status": {"pc": {"disks": [{"mount": "C:\\", "free_gb": 34.0, "total_gb": 465.0}]}},
+             "disk_week": {"C:": (ts, vals), "X:": ([now - DAY, now], [2.7, 50.0])}, "disk_spells": spells,
+             "records": [{"kind": "winevent", "source": "Application Error", "t": low_t + 20, "app": "guard.exe",
+                          "inserts": ["guard.exe"]},
+                         {"kind": "exit", "meaning": "crash (access violation)", "app": "Editor", "t": now - DAY,
+                          "then": {"free_gb": 30.0, "commit_pct": 99.0, "ram_pct": 97}},
+                         {"kind": "exit", "meaning": "crash (access violation)", "app": "Viewer", "t": now - 2 * DAY,
+                          "then": {"free_gb": 30.0, "commit_pct": 40.0, "ram_pct": 50}}]}
+        x = diagnose.Inputs(d)
+        c = diagnose.check_disk(x)
+        self.assertEqual(c["level"], "bad")
+        self.assertTrue(c["summary"].startswith("C: ran out of space "), c["summary"])
+        self.assertTrue(c["summary"].endswith("(0.2 GB free); 34 GB free now"))
+        self.assertTrue(any("the page file grew by 18.3 GB then" in s for s in c["seen"]))
+        self.assertTrue(any(s.startswith("X: was down to 2.7 GB free") for s in c["seen"]))
+        self.assertTrue(any("page file grows" in a for a in c["advice"]))
+        cr = diagnose.check_crashes(x)
+        drive = [s for s in cr["seen"] if "almost full" in s][0]
+        self.assertTrue(drive.startswith("1 of them came with the Windows drive almost full"), drive)
+        self.assertIn("0.2 GB free: guard.exe", drive)                 # (from the disks log: recorded before 1.6.0)
+        memory = [s for s in cr["seen"] if "out of memory to give" in s][0]
+        self.assertIn("99 % of the memory and page file asked for: Editor", memory)
+        self.assertNotIn("Viewer", drive + memory)
+        self.assertIn("C: down to 0.2 GB free", " ".join(diagnose.week_lines(x)))
+        # a drive that only ran low is a warning, though it has room now
+        spells[0].update(lowest=6.0, page_grew=None, writers=[("builder.exe", 5000)])
+        c = diagnose.check_disk(diagnose.Inputs(d))
+        self.assertEqual((c["level"], c["summary"][:27]), ("warn", "C: was down to 6.0 GB free "))
+        self.assertTrue(any("wrote the most then: builder.exe (4.9 GB)" in s for s in c["seen"]))
+
+    # what each program wrote, and the PC at a crash ------------------------------------------------------------------
+
+    def test_what_each_program_wrote(self):
+        from unittest import mock
+        from hwblackbox import programs, winapi
+        from hwblackbox.winapi import Proc
+        self.assertEqual(Proc("a.exe", 1, 1, 0.0, 0, 0).written, 0)       # (snapshots made before 1.6.0's field)
+        t0 = time.time()
+        old = t0 - 3600
+        snap = lambda a, b: {10: Proc("builder.exe", 1, 1, old, 0, 300 * MB, a * MB),         # noqa: E731
+                             11: Proc("builder.exe", 1, 1, old, 0, 300 * MB, b * MB),
+                             20: Proc("quiet.exe", 1, 1, old, 0, 300 * MB, 5 * MB)}
+        log = programs.ProgramLog(183)
+        with mock.patch.object(programs, "interrupt_seconds", return_value=0.0):
+            log.look(snap(1000, 50), now=0, wall=t0)
+            log.look(snap(4000, 550), now=60, wall=t0 + 60)
+            self.assertEqual(log.writers(180.0, 3), [("builder.exe", 3500.0)])       # (the minute under way)
+            rows = {r[0]: r for r in log.minute()}
+        self.assertEqual(rows["builder.exe"][9], 3500.0)
+        self.assertEqual(rows["quiet.exe"][9], 0.0)
+        self.assertEqual(rows[programs.ALL][9], 3500.0)
+        self.assertEqual(log.writers(180.0, 3), [("builder.exe", 3500.0)])
+        on_disk = {r[2]: r for r in programs.read_rows(programs.path_for(dt.date.today()))}
+        self.assertEqual((len(on_disk["builder.exe"]), on_disk["builder.exe"][11]), (12, 3500.0))
+        # the real snapshot carries it, and the memory's facts are there
+        me = winapi.process_snapshot()[os.getpid()]
+        self.assertGreaterEqual(me.written, 0)
+        m = winapi.memory_now()
+        self.assertTrue(0 < m["ram_pct"] <= 100 and 0 < m["commit_pct"] <= 100 and m["page_gb"] >= 0, m)
+        from hwblackbox.dashboard import server
+        self.assertEqual(server.METRICS["write"], (11, "MB"))
+
+    def test_the_pc_at_a_crash(self):
+        from hwblackbox.watcher import Watcher
+        c = Watcher.conditions()
+        self.assertEqual(sorted(c), ["commit_pct", "free_gb", "ram_pct"])
+        self.assertEqual(Watcher.conditions_text({"free_gb": 0.2, "ram_pct": 97, "commit_pct": 99.4}),
+                         "the Windows drive had 0.2 GB free; 97 % of the memory was in use; programs had asked for 99 "
+                         "% of what Windows can give (the memory and the page file)")
+        self.assertEqual(Watcher.conditions_text(None), "")
+
+    # problems as records --------------------------------------------------------------------------------------------
+
+    def test_problems_are_records(self):
+        import types
+        from hwblackbox import service
+        from hwblackbox.dashboard.server import describe
+        svc = types.SimpleNamespace(jrnl=Recorder(), problem_since={}, problem_text={})
+        note = lambda problems, at: service.Service.note_problems(svc, problems, now=at)       # noqa: E731
+        note(["C: has only 9.5 GB free"], 1000.0)
+        note(["C: has only 3.8 GB free"], 1060.0)                      # (the same problem, a minute on)
+        note(["C: has only 3.8 GB free", "The port check failed: x"], 1120.0)
+        note(["The port check failed: x"], 5000.0)
+        note([], 5060.0)
+        got = [(r["event"], r["text"], r.get("for_s")) for r in svc.jrnl.recs]
+        self.assertEqual(got, [("started", "C: has only 9.5 GB free", None),
+                               ("started", "The port check failed: x", None),
+                               ("over", "C: has only 3.8 GB free", 4000),
+                               ("over", "The port check failed: x", 3940)])
+        e = describe(svc.jrnl.recs[0], 1000.0)
+        self.assertEqual((e["text"], e["level"], e["group"]), ("Problem: C: has only 9.5 GB free", "bad", "monitor"))
+        self.assertEqual(describe(svc.jrnl.recs[2], 5000.0)["text"],
+                         "Problem over after 1 h 7 min: C: has only 3.8 GB free")
+
+    # the power-offs' pattern --------------------------------------------------------------------------------------
+
+    def test_did_the_change_stop_the_power_offs(self):
+        import math
+        from hwblackbox import diagnose
+        from hwblackbox.util import iso_at
+        now = 1765000000.0
+        gaps = [1, 10, 26, 11, 2, 9, 16, 33, 3, 16]                    # (days: a desktop's, Aug to Dec 2026)
+        times = [now - 150 * DAY]
+        for g in gaps:
+            times.append(times[-1] + g * DAY)
+        offs = [{"went_down": iso_at(t), "gap_s": 11.0} for t in times]
+        offs[2]["gap_s"] = 67000.0                                      # (one stayed off overnight)
+        self.assertIsNone(diagnose.power_stats([], [], now))
+        st = diagnose.power_stats(offs, [], now)
+        self.assertEqual((st["n"], st["back_fast"], st["change"]), (11, 10, None))
+        self.assertEqual([round(g / DAY) for g in st["gaps_s"]], [1, 10, 33])
+        # a change the power-offs went on after: it didn't stop them
+        mark = {"at": iso_at(times[6] + DAY), "text": "A BIOS setting"}
+        st = diagnose.power_stats(offs, [mark, {"at": iso_at(now + DAY), "text": "not yet"}], now)
+        self.assertEqual((st["change"]["text"], st["change"]["after"]), ("A BIOS setting", 4))
+        self.assertIn("4 more, the first after 15 days. It didn't stop them", diagnose.power_lines(st, now)[1])
+        # none since the last change, 28 days on: at their usual 12.7 days apart that's luck 1 time in 9
+        later = times[-1] + 28 * DAY
+        st = diagnose.power_stats(offs, [dict(mark, at=iso_at(times[-1] + 60), text="The memory's profile off",
+                                              auto=True)], later)
+        ch = st["change"]
+        self.assertAlmostEqual(ch["mean_gap_s"] / DAY, 12.7, places=1)
+        self.assertAlmostEqual(ch["luck"], math.exp(-28 / 12.7), places=2)
+        self.assertAlmostEqual((ch["sure_at"] - ch["at"]) / DAY, 12.7 * math.log(20), places=0)
+        line = diagnose.power_lines(st, later)[1]
+        self.assertIn("28 days without one", line)
+        self.assertIn("would happen by luck about 1 time in 9: not long enough to tell yet. By ", line)
+        st = diagnose.power_stats(offs, [dict(mark, at=iso_at(times[-1] + 60))], times[-1] + 60 * DAY)
+        self.assertIn("it looks like it worked", diagnose.power_lines(st, times[-1] + 60 * DAY)[1])
+        # Diagnose: seconds are seconds (it said "off for 1 min" of a PC back in 11 s), with the pattern under them
+        self.assertEqual((diagnose.short(11), diagnose.short(19.4), diagnose.short(600)), ("11 s", "19 s", "10 min"))
+        setup_now = {"now": {"memory": {"speed": 3600, "type": "DDR4", "over_standard": True},
+                             "bios": {"version": "F2", "date": "2021-07-13"}}}
+        c = diagnose.check_power_offs(diagnose.Inputs({"now": now, "power_offs": offs, "milestones": [mark],
+                                                       "setup": setup_now, "status": {"sensors": {}}}))
+        self.assertTrue(any(s.endswith(": off for 11 s") for s in c["seen"]), c["seen"])
+        self.assertTrue(any("from 1 day to 33 days apart, 10 days in the middle" in s for s in c["seen"]), c["seen"])
+        self.assertTrue(any(s.startswith("11 since ") for s in c["seen"]))
+        self.assertTrue(any("memory runs at 3600 MHz" in a for a in c["advice"]))
+        self.assertTrue(any("BIOS is F2, from 2021" in a for a in c["advice"]))
+
+    # the PC's setup -------------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def smbios_table(speed=3600, configured=3600, kind=0x1A, size_mb=16384):
+        import struct
+        body = bytearray(0x22)
+        body[0], body[1] = 17, 0x22
+        struct.pack_into("<H", body, 0x0C, size_mb)
+        body[0x12] = kind
+        struct.pack_into("<H", body, 0x15, speed)
+        body[0x17], body[0x1A] = 1, 2
+        struct.pack_into("<H", body, 0x20, configured)
+        empty = bytearray(0x22)
+        empty[0], empty[1] = 17, 0x22                                   # (an empty slot: size 0)
+        return (bytes([0, 5, 0, 0, 1]) + b"Vendor\0\0" + bytes(body) + b"Maker\0PART-3600\0\0" + bytes(empty) + b"\0\0" +
+                bytes(body) + b"Maker\0PART-3600\0\0" + bytes([127, 4, 0, 0]) + b"\0\0")
+
+    def test_the_pcs_setup_and_its_changes(self):
+        from hwblackbox import diagnose, setup
+        mods = setup.parse_smbios(self.smbios_table())
+        self.assertEqual(mods, [{"gb": 16.0, "speed": 3600, "configured": 3600, "type": "DDR4", "maker": "Maker",
+                                 "part": "PART-3600"}] * 2)
+        m = setup.memory(mods)
+        self.assertEqual((m["total_gb"], m["speed"], m["over_standard"]), (32.0, 3600, True))
+        self.assertEqual(setup.memory_text(m), "2 x 16 GB DDR4 at 3600 MHz")
+        self.assertFalse(setup.memory(setup.parse_smbios(self.smbios_table(3600, 2133)))["over_standard"])
+        self.assertIsNone(setup.memory(setup.parse_smbios(self.smbios_table(6000, 6000, 0x22)))["over_standard"])
+        self.assertEqual(setup.parse_smbios(b"\x11\x03"), [])              # (a damaged table reads as nothing)
+        self.assertIsNone(setup.memory([]))
+        # this PC's own reads without failing (whatever it has)
+        self.assertEqual(sorted(setup.read()), ["bios", "graphics", "memory", "windows"])
+        first = {"bios": {"version": "F2", "date": "2021-07-13", "board": "Example B550"}, "memory": m,
+                 "graphics": [{"name": "Example GPU", "driver": "32.0.1"}], "windows": "build 28120.3722"}
+        rec, path = Recorder(), os.path.join(paths.P.state, "setup.json")
+        self.assertEqual(setup.check(rec, path, reader=lambda: first, now="2026-12-01T10:00:00-05:00"), [])
+        self.assertEqual([r["event"] for r in rec.recs], ["recorded"])
+        self.assertEqual(setup.check(rec, path, reader=lambda: first), [])                   # (nothing changed)
+        second = dict(first, bios={"version": "F5h", "date": "2026-10-02", "board": "Example B550"},
+                      memory=setup.memory(setup.parse_smbios(self.smbios_table(3600, 2133))),
+                      graphics=[{"name": "Example GPU", "driver": "32.0.2"}], windows=None)   # (one unreadable now)
+        found = setup.check(rec, path, reader=lambda: second, now="2026-12-16T09:00:00-05:00")
+        self.assertEqual([c[0] for c in found], ["bios", "memory", "graphics driver"])
+        self.assertEqual(rec.recs[-3]["text"], "The BIOS changed: F5h (2026-10-02), was F2 (2021-07-13)")
+        self.assertEqual(rec.recs[-2]["text"], "The memory's setup changed: 2 x 16 GB DDR4 at 2133 MHz, was 2 x 16 GB "
+                                               "DDR4 at 3600 MHz")
+        self.assertEqual(setup.load(path)["now"]["windows"], "build 28120.3722")              # (kept: not a change)
+        marks = setup.marks(path)
+        self.assertEqual([(k["at"], k["auto"]) for k in marks], [("2026-12-16T09:00:00-05:00", True)] * 2)   # (not the driver)
+        lines = setup.summary(setup.load(path)["now"])
+        self.assertEqual(lines[0], "BIOS F5h (2026-10-02), Example B550")
+        self.assertEqual(lines[1], "Memory: 2 x 16 GB DDR4 at 2133 MHz: a standard speed")
+        from hwblackbox.dashboard.server import describe
+        e = describe(rec.recs[-3], 0)
+        self.assertEqual((e["level"], e["group"]), ("warn", "hardware"))
+        # Diagnose: the setup, with a change of the last 30 days
+        now = parse_epoch("2026-12-17T09:00:00-05:00")
+        c = diagnose.check_setup(diagnose.Inputs({"now": now, "setup": setup.load(path)}))
+        self.assertEqual((c["level"], c["summary"][:30]), ("info", "3 changes in the last 30 days:"))
+        c = diagnose.check_setup(diagnose.Inputs({"now": now + 40 * DAY, "setup": setup.load(path)}))
+        self.assertEqual((c["level"], c["summary"]), ("ok", "BIOS F5h (2026-10-02); memory 2 x 16 GB DDR4 at 2133 MHz"))
+        self.assertIsNone(diagnose.check_setup(diagnose.Inputs({"now": now})))
+
+    # the user's own marks, and the page ---------------------------------------------------------------------------
+
+    def test_marking_a_change_from_the_page(self):
+        from unittest import mock
+        from hwblackbox import setup
+        from hwblackbox.dashboard import server
+        from hwblackbox.util import write_json
+        mine = os.path.join(paths.P.sessions, "S-1-5-21-1-2-3-1001")
+        os.makedirs(mine)
+        write_json(paths.P.config, {"dashboard": {"milestones": [{"at": "2026-10-08T19:03:00", "text": "By hand"}]}})
+        write_json(paths.P.setup, {"now": {}, "changes": [
+            {"at": "2026-11-01T08:00:00-05:00", "what": "bios", "text": "The BIOS changed: F5h, was F2"},
+            {"at": "2026-11-02T08:00:00-05:00", "what": "windows", "text": "Windows was updated"}]})
+        with mock.patch.object(server, "my_folder", return_value=mine):
+            self.assertEqual(server.post_milestone({"text": "  "}), {"error": "Say what changed"})
+            self.assertIn("error", server.post_milestone({"text": "x", "at": time.time() + 86400}))
+            self.assertIn("error", server.post_milestone({"text": "x", "at": "yesterday"}))
+            got = server.post_milestone({"text": "The  memory's profile\noff " + "x" * 300,
+                                         "at": parse_epoch("2026-12-16T09:00:00-05:00")})
+            marks = got["milestones"]
+            self.assertEqual([m["text"][:24] for m in marks], ["By hand", "The BIOS changed: F5h, w",
+                                                               "The memory's profile off"])
+            self.assertEqual((marks[1].get("auto"), len(marks[2]["text"]), bool(marks[2]["mine"])), (True, 140, True))
+            self.assertEqual(server.api_overview({})["milestones"], marks)
+            self.assertIn("error", server.post_milestone_remove({"id": "nope"}))
+            left = server.post_milestone_remove({"id": marks[2]["mine"]})["milestones"]
+            self.assertEqual(len(left), 2)
+        with mock.patch.object(server, "my_folder", return_value=None):
+            self.assertIn("error", server.post_milestone({"text": "x"}))
+        for path in ("/api/milestones/add", "/api/milestones/remove", "/api/settings/change"):
+            self.assertIn(path, server.POSTS)
+        from hwblackbox import update
+        self.assertEqual(update.ELEVATED["settings"], "settings")       # (a fixed command: nothing from the page)
+        self.assertEqual(setup.MILESTONE, ("bios", "memory"))
+
+    def test_a_port_open_briefly_is_one_line(self):
+        from hwblackbox.dashboard import server
+        ev = lambda t, event, port, pid=7: server.describe(                                         # noqa: E731
+            {"kind": "port", "event": event, "addr": "127.0.0.1:%d" % port, "exe": "node.exe", "pid": pid}, t)
+        events = [ev(100, "open", 8000), ev(110, "open", 9000), ev(145, "closed", 8000),
+                  ev(5000, "closed", 9000), ev(6000, "closed", 7000)]
+        out = server.merge_brief_ports(events)
+        self.assertEqual([e["text"] for e in out], ["Port 127.0.0.1:9000 open: node.exe",
+                                                    "Port 127.0.0.1:8000 was open for 45 s: node.exe",
+                                                    "Port 127.0.0.1:9000 closed: node.exe",
+                                                    "Port 127.0.0.1:7000 closed: node.exe"])
+
+    def test_the_update_told_again_and_the_weeks_summary(self):
+        from unittest import mock
+        from hwblackbox import notify
+        folder = os.path.join(paths.P.sessions, "me")
+        os.makedirs(folder)
+        sent, t = [], [1765000000.0]
+        with mock.patch.object(notify.time, "time", side_effect=lambda: t[0]):
+            n = notify.Notifier(folder, 9070, send=lambda *a: sent.append(a), clock=lambda: t[0])
+            st = {"problems": [], "attributes": {}}
+            self.assertEqual(n.check(st), [])                             # (the first look)
+            self.assertFalse(n.weekly_due())                              # (the first week starts now)
+            offer = {"version": "9.9.9"}
+            t[0] += 60
+            self.assertEqual(n.check(st, offer=offer), ["HW Blackbox 9.9.9 is out"])
+            t[0] += 6 * 86400
+            self.assertEqual(n.check(st, offer=offer), [])
+            t[0] += 86400 + 60
+            self.assertEqual(n.check(st, offer=offer), ["HW Blackbox 9.9.9 is still waiting"])
+            t[0] += 3600
+            self.assertEqual(n.check(st, offer=offer), [])                # (and not again for a week)
+            # the week's summary: due after a week, shown when there's something in it
+            self.assertTrue(n.weekly_due())
+            t[0] += 700                                                   # (past the ration's ten minutes)
+            self.assertEqual(n.weekly(["1 power-off (the last Mon 14 Dec 07:56)", "6 program crashes (a.exe)"]),
+                             ["HW Blackbox: the last 7 days"])
+            self.assertEqual(sent[-1][1], "1 power-off (the last Mon 14 Dec 07:56); 6 program crashes (a.exe)")
+            self.assertFalse(n.weekly_due())
+            t[0] += 7 * 86400 + 1
+            self.assertTrue(n.weekly_due())
+            self.assertEqual(n.weekly([]), [])                            # (a quiet week: nothing shown)
+            self.assertFalse(n.weekly_due())
+        self.assertIn("weekly", notify.KINDS)
+        # what survives a restart of the agent
+        n2 = notify.Notifier(folder, 9070, send=lambda *a: sent.append(a), clock=lambda: t[0])
+        self.assertEqual(n2.seen.get("update"), "9.9.9")
+        self.assertIsInstance(n2.seen.get("weekly_at"), float)
+
+    def test_the_settings_window(self):
+        from hwblackbox import settingsmenu
+        from hwblackbox.util import read_json, write_json
+        write_json(paths.P.config, {"disk_warn_gb": 10, "home_assistant": {"enabled": True}})
+        said, restarted = [], []
+
+        def run(*typed):
+            keys = iter(typed)
+            return settingsmenu.menu(read=lambda prompt: next(keys), say=said.append, path=paths.P.config,
+                                     restart=lambda: restarted.append(1))
+        self.assertEqual(run("1", "15", ""), 0)                            # (a drive limit: live, no restart)
+        cfg = read_json(paths.P.config)
+        self.assertEqual((cfg["disk_warn_gb"], cfg["home_assistant"]), (15, {"enabled": True}))
+        self.assertEqual((said[-1], restarted), ("The service takes them within a minute.", []))
+        run("1", "lots", "99", "")
+        self.assertTrue(any(s.startswith("Not changed: ") for s in said))
+        self.assertIn("That isn't one of the numbers.", said)
+        self.assertEqual(read_json(paths.P.config)["disk_warn_gb"], 15)
+        run("5", "30", "", "y")                                            # (the UPS's limit: the service restarts)
+        self.assertEqual((read_json(paths.P.config)["ups"]["lost_problem_min"], restarted), (30, [1]))
+        run("9", "a", "notepad.exe", "", "", "n")                          # (the watch list: an app added)
+        watch = read_json(paths.P.config)["watch"]
+        self.assertEqual(watch[-1], {"exe": "notepad.exe", "label": "notepad.exe"})
+        self.assertEqual(len(watch), 3)
+        run("9", "a", "C:\\evil\\x.exe", "")
+        run("9", "2", "")                                                  # (HW Blackbox's own agent stays)
+        self.assertEqual(len(read_json(paths.P.config)["watch"]), 3)
+        self.assertEqual(restarted, [1])
+        run("")
+        self.assertEqual(said[-1], "Nothing was changed.")
+        view = settingsmenu.view(config.load())
+        self.assertEqual([r["value"] for r in view["rows"][:5]], [15, 2, 10, 5, 30])
+        self.assertEqual(view["watch"][-1], "notepad.exe")
+        self.assertEqual(config.defaults()["disk_full_gb"], 2)
+        for key in ("disk_full_gb", "disk_warn_other_gb"):
+            self.assertIn(key, config.LIVE)
+
+    def test_the_page(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "hwblackbox", "dashboard", "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        # the look is set before anything is drawn, dark unless chosen; the light one has every colour of its own
+        self.assertLess(page.index('localStorage.getItem("theme")'), page.index("<style>"))
+        self.assertIn(':root[data-theme="light"] {', page)
+        self.assertIn('lsSet("theme", pick.dataset.themePick); location.reload();', page)
+        dark = page[page.index("const COLORS = ["):page.index("].map(tc);")]
+        light = page[page.index("const LIGHT = {"):page.index("const tc = ")]
+        for color in dark[dark.index("[") + 1:].replace('"', "").split(","):
+            self.assertIn('"%s":' % color.strip(), light)
+        # the Power tab's mark, Processes' "Written", Settings' window
+        for piece in ('markChange("/api/milestones/add"', '"/api/milestones/remove"', 'post("/api/settings/change")',
+                      '<button data-m="write">Written</button>', "overview.power_pattern", 'data-unmark="'):
+            self.assertIn(piece, page)
 
 
 def parse_epoch(text):
