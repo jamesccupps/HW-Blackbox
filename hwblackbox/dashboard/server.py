@@ -405,7 +405,7 @@ def power_pattern():
     sentences for the Power tab."""
     from .. import diagnose
     now = time.time()
-    st = diagnose.power_stats(power_offs(), milestones(), now)
+    st = diagnose.power_stats(cached("power_offs", 30, power_offs), milestones(), now)
     return {"stats": st, "lines": diagnose.power_lines(st, now)} if st else None
 
 

@@ -834,7 +834,8 @@ class UpsWatch:
         now = self.clock()
         if not self.info and self.remembered and now - began >= REMEMBER_AFTER:
             r, self.remembered = self.remembered, None
-            since = r.get("lost_at") or r["seen_at"]
+            # (answering when the last run ended: it went away while the service was down, so from this run's start)
+            since = r.get("lost_at") or began
             if now - since < FORGET_S:
                 with self.lock:
                     self.info = {k: r.get(k) for k in ("maker", "model", "serial")}

@@ -3744,6 +3744,7 @@ class NewIn160Test(TempData):
         self.assertIsNone(w2.state_word())
         w2._still_lost(now2[0] - ups.REMEMBER_AFTER)
         self.assertEqual(w2.state_word(), "not answering")
+        self.assertEqual(w2.lost_at, 1765000005.0)                  # (lost when the last run lost it)
         self.assertEqual(w2.view()["model"], "Model 1500")
         self.assertIn("isn't being read", w2.problems()[0])
         # plugged back in: connected, with how long it was away, and no problem
