@@ -150,8 +150,9 @@ def main():
                    "home_assistant": {"enabled": True, "env_file": "C:\\ProgramData\\HWBlackbox\\secrets\\home_assistant.env",
                                       "entity": "sensor.demo_pc_hw_blackbox", "name": "DEMO-PC HW Blackbox"},
                    "dashboard": {"enabled": True, "port": 9079,
-                                 "milestones": [{"at": (start + dt.timedelta(hours=26)).isoformat(timespec="seconds"),
-                                                 "text": "BIOS updated to 3201 (fan curves reset)"}]}}, f, indent=1)
+                                 "milestones": [{"at": (start + dt.timedelta(hours=26, minutes=8)).isoformat(
+                                     timespec="seconds"), "text": "Fan curves set again after the BIOS update"}]}},
+                  f, indent=1)
 
     # the 5-second log, the gaps where the PC was off
     rows, t, last = [], start, None
@@ -394,6 +395,16 @@ def main():
 
     # what's true now
     st = os.path.join(out, "state")
+    # the PC's setup (setup.py, 1.6.0): the BIOS of the milestone above, the memory on its EXPO profile
+    bios_at = (start + dt.timedelta(hours=26)).isoformat(timespec="seconds")
+    mods = [{"gb": 16.0, "speed": 6000, "configured": 6000, "type": "DDR5", "maker": "Example", "part": "EX5-6000"}] * 2
+    with open(os.path.join(st, "setup.json"), "w", encoding="utf-8") as f:
+        json.dump({"at": bios_at, "now": {
+            "bios": {"version": "3201", "date": "2026-09-18", "vendor": "American Megatrends Inc.", "board": BOARD},
+            "memory": {"modules": mods, "total_gb": 32.0, "type": "DDR5", "speed": 6000, "over_standard": None},
+            "graphics": [{"name": GPU, "driver": "32.0.15.6094"}], "windows": "24H2, build 26100.4652"},
+            "changes": [{"at": bios_at, "what": "bios", "text": "The BIOS changed: 3201 (2026-09-18), was 3024 "
+                                                                "(2026-05-07)"}]}, f)
     sensors = make_sensors(m.row(now), start)
     with open(os.path.join(st, "sensors.json"), "w", encoding="utf-8") as f:
         json.dump(sensors, f)

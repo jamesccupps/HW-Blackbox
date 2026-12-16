@@ -103,10 +103,10 @@ footer { color: var(--dim); font-size: 14px; padding: 48px 0 40px; text-align: c
     <div class="grid">
       <div class="card"><h3>Every sensor, every 5 seconds</h3><p>CPU, motherboard sensor chip, fans, GPU (NVIDIA through NVML; AMD and Intel through LibreHardwareMonitor), load and memory, with minimum, maximum and average.</p></div>
       <div class="card"><h3>The rails, four times a second</h3><p>+12 / +5 / +3.3 V, Vcore, SoC, CPU power and temperature, on their own high-priority thread. Each row is on disk before the next is taken.</p></div>
-      <div class="card"><h3>A report after every power-off</h3><p>When the PC really went down (the last logged row, not Windows' guess), how long it was off, and the last two minutes of readings. With a UPS on USB (CyberPower, APC, Eaton and most others), what it said up to the cut, so the report tells the wall power from the PC's own power supply. The UPS also shows the wall voltage day to day: each dip, any spell outside the range it should stay in, and its battery's runtime as it ages.</p></div>
+      <div class="card"><h3>A report after every power-off</h3><p>When the PC really went down (the last logged row, not Windows' guess), how long it was off, and the last two minutes of readings. With a UPS on USB (CyberPower, APC, Eaton and most others), what it said up to the cut, so the report tells the wall power from the PC's own power supply. The UPS also shows the wall voltage day to day: each dip, any spell outside the range it should stay in, and its battery's runtime as it ages. After a change (a BIOS setting, the memory's XMP profile, a part), it counts the days without a power-off and says when that's long enough to mean the change worked.</p></div>
       <div class="card"><h3>Apps closing and crashing</h3><p>Starts, exits and exit codes in words for the apps you choose, and an incident report with the last three minutes of everything.</p></div>
       <div class="card"><h3>Windows' own records</h3><p>Crashes, hangs, display driver resets, who asked for a shutdown or restart, sign-ins and sign-outs, sleep, updates waiting for a restart, and the errors the CPU, memory and PCIe report.</p></div>
-      <div class="card"><h3>Ports, disks and drives</h3><p>Who listens on which port, and clashes; every drive's free space, with a warning when the Windows drive fills up fast; each drive's health, temperature and wear.</p></div>
+      <div class="card"><h3>Ports, disks and drives</h3><p>Who listens on which port, and clashes; every drive's free space, with a warning when the Windows drive fills up fast and what filled it (a program, or Windows' page file); each drive's health, temperature and wear.</p></div>
     </div>
   </section>
 
@@ -114,7 +114,7 @@ footer { color: var(--dim); font-size: 14px; padding: 48px 0 40px; text-align: c
     <h2>A closer look</h2>
     <div class="gallery">
       <figure><img width="1440" height="1060" class="shot" src="images/charts.png" alt="Charts of temperatures, power and voltages over three days, with a power-off marked" loading="lazy"><figcaption><b>Charts:</b> any reading over up to a week, with power-offs and your own milestones marked.</figcaption></figure>
-      <figure><img width="1440" height="1040" class="shot" src="images/power.png" alt="The rails four times a second, and the power-offs caught" loading="lazy"><figcaption><b>Power:</b> the rails four times a second, and every power-off caught.</figcaption></figure>
+      <figure><img width="1440" height="1040" class="shot" src="images/power.png" alt="The rails four times a second, and the power-offs caught" loading="lazy"><figcaption><b>Power:</b> the rails four times a second, every power-off caught, and the PC's setup and changes.</figcaption></figure>
       <figure><img width="1440" height="900" class="shot" src="images/events.png" alt="The events list: apps, shutdowns, sessions and Windows records" loading="lazy"><figcaption><b>Events:</b> crashes, shutdowns and who asked, sessions, port clashes.</figcaption></figure>
       <figure><img width="1440" height="900" class="shot" src="images/incident.png" alt="A power-off report" loading="lazy"><figcaption><b>Incidents:</b> the report written after a power-off.</figcaption></figure>
     </div>
