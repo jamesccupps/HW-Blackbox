@@ -82,8 +82,12 @@ class Service:
         self.agents = Agents(self.jrnl, restart=not test, folders=not test)
         self.watcher = Watcher(self.jrnl, self.cfg, self.ports, self.agents, test)
         self.disks = DiskWatch(self.jrnl, self.cfg["sensors"]["keep_days"])
+        self.disks.writers = self.watcher.programs.writers     # (who wrote the most, for "filling up fast")
         self.drives = DriveWatch(self.jrnl, self.cfg["sensors"]["keep_days"])
-        self.ups = UpsWatch(self.jrnl, self.cfg["ups"]["keep_days"]) if self.cfg["ups"]["enabled"] else None
+        self.ups = UpsWatch(self.jrnl, self.cfg["ups"]["keep_days"], seen_path=paths.P.ups_seen,
+                            lost_problem_s=60.0 * self.cfg["ups"]["lost_problem_min"]) \
+            if self.cfg["ups"]["enabled"] else None
+        self.problem_since, self.problem_text = {}, {}   # problem key -> when it started, and its latest words
         self.lock = threading.Lock()         # the watcher's state: its thread, and the service manager's calls
         self.deadman = None
         self.host = None
@@ -300,11 +304,29 @@ class Service:
             self.cpu_pct = round(100 * (c - self.cpu_mark[1]) / (t - self.cpu_mark[0]), 2)
             self.cpu_mark = (t, c)
         state, problems, attrs = status.build(self)
+        self.note_problems(problems)
         self.last_status = (state, problems, attrs)
         status.write(self, state, problems, attrs)
         if push and self.ha_on() and self.poweroff_checked:
             self.ha.submit(self.cfg["home_assistant"], status.ha_payload(self, state, problems, attrs),
                            status.ha_ups_states(self))
+
+    def note_problems(self, problems, now=None):
+        """A record when a problem starts and one when it's over (1.6.0), so the Events tab and Diagnose have what
+        HW Blackbox said and when. Until then a problem lived only in the status of the moment: to see when it had
+        warned of a full drive, Home Assistant's history had to be read. A problem is known by its words with the
+        measurements taken out (notify.problem_key), as the notifications know it."""
+        from .notify import problem_key
+        now = now or time.time()
+        cur = {problem_key(p): p for p in problems}
+        for key, text in cur.items():
+            if key not in self.problem_since:
+                self.problem_since[key] = now
+                self.jrnl.write("problem", {"event": "started", "text": text})
+        for key in [k for k in self.problem_since if k not in cur]:
+            since = self.problem_since.pop(key)
+            self.jrnl.write("problem", {"event": "over", "text": self.problem_text.get(key), "for_s": round(now - since)})
+        self.problem_text = cur
 
     def ha_on(self):
         return not self.test and bool((self.cfg.get("home_assistant") or {}).get("enabled"))

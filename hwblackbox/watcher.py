@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import time
 
 import psutil
@@ -269,6 +270,8 @@ class Watcher:
             # recorded, not an incident. A crash still is one.
             rec["while_session_ends"] = True
             report = False
+        if crashed(code):
+            rec["then"] = self.conditions()
         self.jrnl.write("exit", rec)
         if report:
             self.incident(t.exe, "%s ended: %s" % (t.label, meaning(code)), rec)
@@ -374,6 +377,8 @@ class Watcher:
             times.append(now)
             if self.flood_skipped.get(key):
                 rec["skipped_before"] = self.flood_skipped.pop(key)
+            if crash and app and not rec.get("backfill"):
+                rec["then"] = self.conditions()
             self.jrnl.write("winevent", rec)
             self.note_event(rec)
             if crash and app and not rec.get("backfill"):
@@ -424,6 +429,32 @@ class Watcher:
             if note:
                 self.notes["last_drive_error"] = "%s: %s" % (at, note)
 
+    @staticmethod
+    def conditions():
+        """The PC at this moment, for a crash's record (1.6.0): the Windows drive's free space, the memory in use and
+        the commit. A full drive or no memory left makes programs fail, and the crash's own record doesn't say so: on
+        2026-12-12 two programs crashed in the second the drive reached 0.2 GB free."""
+        out = dict(winapi.memory_now())
+        out.pop("page_gb", None)
+        try:
+            from .disks import system_drive
+            out["free_gb"] = round(shutil.disk_usage(system_drive() + "\\").free / 2**30, 1)
+        except OSError:
+            pass
+        return out or None
+
+    @staticmethod
+    def conditions_text(c):
+        bits = []
+        if (c or {}).get("free_gb") is not None:
+            bits.append("the Windows drive had %.1f GB free" % c["free_gb"])
+        if (c or {}).get("ram_pct") is not None:
+            bits.append("%d %% of the memory was in use" % c["ram_pct"])
+        if (c or {}).get("commit_pct") is not None:
+            bits.append("programs had asked for %d %% of what Windows can give (the memory and the page file)"
+                        % c["commit_pct"])
+        return "; ".join(bits)
+
     def biggest(self, n=8):
         rows = sorted(((p.private, p.name, pid, p.session) for pid, p in self.snapshot.items() if pid), reverse=True)
         return ["%s (pid %d, session %d): %d MB private" % (name, pid, s, mem // 2**20) for mem, name, pid, s in rows[:n]]
@@ -455,10 +486,17 @@ class Watcher:
                 f.write("The record:\n%s\n\n" % json.dumps(rec, indent=2, default=str))
                 for sid, scr in sorted(self.agents.screens().items()):
                     f.write("The screens now (session %d):\n  %s\n\n" % (sid, "\n  ".join(scr) or "?"))
+                then = self.conditions_text(rec.get("then") or self.conditions())
+                if then:
+                    f.write("The PC then: %s.\n\n" % then)
                 f.write("The biggest processes now (private memory):\n  %s\n\n" % "\n  ".join(self.biggest()))
                 busy = self.programs.busiest(3)
                 if busy:
                     f.write("The busiest programs, the last 3 minutes (CPU):\n  %s\n\n" % "\n  ".join(busy))
+                wrote = self.programs.writers(180.0, 5)
+                if wrote:
+                    f.write("Wrote the most, the last 3 minutes:\n  %s\n\n" % "\n  ".join(
+                        "%s: %d MB" % (name, mb) for name, mb in wrote))
                 f.write("The last 3 minutes (everything the service wrote):\n")
                 for r in self.jrnl.recent(180):
                     f.write("  %s\n" % json.dumps(r, default=str))

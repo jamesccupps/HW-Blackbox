@@ -44,13 +44,13 @@ EPOCH_1601 = 11644473600
 
 # every process in one call -----------------------------------------------------------------------------------------
 
-Proc = collections.namedtuple("Proc", "name ppid session created cpu private")
+Proc = collections.namedtuple("Proc", "name ppid session created cpu private written", defaults=(0,))
 
 
 def process_snapshot():
-    """{pid: Proc(name, parent pid, session, created (epoch s), CPU time (100 ns units), private bytes)} for every
-    process, from one NtQuerySystemInformation(SystemProcessInformation) call, about 10 ms. Asking process by process
-    (psutil) takes seconds, and can't open some of them."""
+    """{pid: Proc(name, parent pid, session, created (epoch s), CPU time (100 ns units), private bytes, bytes written
+    so far)} for every process, from one NtQuerySystemInformation(SystemProcessInformation) call, about 10 ms. Asking
+    process by process (psutil) takes seconds, and can't open some of them."""
     size = 1 << 20
     while True:
         buf = ctypes.create_string_buffer(size)
@@ -64,19 +64,47 @@ def process_snapshot():
     out, off = {}, 0
     while True:
         # SYSTEM_PROCESS_INFORMATION (x64): CreateTime @32, UserTime @40, KernelTime @48, ImageName @56 (length) and
-        # @64 (buffer), UniqueProcessId @80, InheritedFromUniqueProcessId @88, SessionId @100, PagefileUsage @184
+        # @64 (buffer), UniqueProcessId @80, InheritedFromUniqueProcessId @88, SessionId @100, PagefileUsage @184,
+        # WriteTransferCount @240 (every byte it has written: files mostly, pipes and devices too)
         nxt = struct.unpack_from("<I", buf, off)[0]
         created, user, kernel = struct.unpack_from("<qqq", buf, off + 32)
         nlen, nptr = struct.unpack_from("<H", buf, off + 56)[0], struct.unpack_from("<Q", buf, off + 64)[0]
         pid, ppid = struct.unpack_from("<QQ", buf, off + 80)
         session = struct.unpack_from("<I", buf, off + 100)[0]
         private = struct.unpack_from("<Q", buf, off + 184)[0]
+        written = struct.unpack_from("<Q", buf, off + 240)[0]
         name = ctypes.wstring_at(nptr, nlen // 2) if nptr and nlen else ("System Idle Process" if pid == 0 else "?")
-        out[pid] = Proc(name, ppid, session, created / 1e7 - EPOCH_1601 if created else 0.0, user + kernel, private)
+        out[pid] = Proc(name, ppid, session, created / 1e7 - EPOCH_1601 if created else 0.0, user + kernel, private,
+                        written)
         if not nxt:
             break
         off += nxt
     return out
+
+
+class _MemStatus(ctypes.Structure):
+    _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+
+def memory_now():
+    """{"ram_pct": the memory in use, "commit_pct": what programs have asked for against what Windows can give (the
+    memory plus the page file: at 100 % programs are refused and fail), "page_gb": the page file's size now}, from
+    one GlobalMemoryStatusEx call; {} if Windows won't say. A page file left to Windows grows as the commit nears its
+    limit, on the Windows drive: tens of GB within minutes."""
+    m = _MemStatus()
+    m.dwLength = ctypes.sizeof(m)
+    try:
+        if not k32.GlobalMemoryStatusEx(ctypes.byref(m)) or not m.ullTotalPageFile:
+            return {}
+    except Exception:
+        return {}
+    return {"ram_pct": int(m.dwMemoryLoad),
+            "commit_pct": round(100.0 * (m.ullTotalPageFile - m.ullAvailPageFile) / m.ullTotalPageFile, 1),
+            "page_gb": round(max(0, m.ullTotalPageFile - m.ullTotalPhys) / 2**30, 1)}
 
 
 # the TCP listeners -------------------------------------------------------------------------------------------------

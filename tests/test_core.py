@@ -2119,16 +2119,16 @@ class NewIn114Test(TempData):
             rows = {r[0]: r for r in log.minute()}
         self.assertEqual(sorted(c.args[0] for c in cmd_of.call_args_list), [500, 600])   # (once each; not small.exe)
         self.assertEqual(rows["python.exe"][2], 27800.0)                                 # (the program's peak)
-        self.assertEqual(rows["python.exe"][7:], (500, cmds[500]))
-        self.assertEqual(rows["small.exe"][7:], (None, None))
+        self.assertEqual(rows["python.exe"][7:9], (500, cmds[500]))
+        self.assertEqual(rows["small.exe"][7:9], (None, None))
         with open(programs.path_for(dt.date.today()), encoding="utf-8") as f:
             raw = f.read()
         self.assertIn("'=calc.exe", raw)
         self.assertIn("'-m evil", raw)
         on_disk = {r[2]: r for r in programs.read_rows(programs.path_for(dt.date.today()))}
-        self.assertEqual(on_disk["python.exe"][9:], (500, cmds[500]))
-        self.assertEqual(on_disk["=calc.exe"][9:], (600, "-m evil"))                    # (read back as it was)
-        self.assertEqual(on_disk["small.exe"][9:], (None, None))
+        self.assertEqual(on_disk["python.exe"][9:11], (500, cmds[500]))
+        self.assertEqual(on_disk["=calc.exe"][9:11], (600, "-m evil"))                  # (read back as it was)
+        self.assertEqual(on_disk["small.exe"][9:11], (None, None))
         # Diagnose names it, at the time memory ran out and for a program that keeps growing
         x = diagnose.Inputs({"now": time.time(), "programs": list(on_disk.values())})
         self.assertEqual(x.big_processes_at(on_disk["python.exe"][0])[0],
@@ -2137,7 +2137,7 @@ class NewIn114Test(TempData):
         with open(programs.path_for(dt.date.today()), "a", encoding="utf-8") as f:
             f.write("%s,60.0,old.exe,1.0,250.0,,,1,42\n" % dt.datetime.now().astimezone().isoformat(timespec="seconds"))
         old_row = [r for r in programs.read_rows(programs.path_for(dt.date.today())) if r[2] == "old.exe"][0]
-        self.assertEqual(old_row[2:], ("old.exe", 1.0, 250.0, None, None, 1, 42, None, None))
+        self.assertEqual(old_row[2:], ("old.exe", 1.0, 250.0, None, None, 1, 42, None, None, None))
 
     def test_a_command_line_for_the_log(self):
         # its arguments with secrets hidden, and its folder when they name no full path
@@ -3010,7 +3010,8 @@ class NewIn130Test(TempData):
         cfg = config.load()
         self.assertTrue(cfg["home_assistant"]["ups_entities"].startswith("sensor."))
         self.assertIn("home_assistant.ups_entities", cfg["error"])
-        self.assertEqual(config.defaults()["ups"], {"enabled": True, "keep_days": 183, "home_assistant": True})
+        self.assertEqual(config.defaults()["ups"], {"enabled": True, "keep_days": 183, "home_assistant": True,
+                                                    "lost_problem_min": 10})
 
     def test_status_build_has_the_ups(self):
         from hwblackbox import status

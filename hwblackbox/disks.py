@@ -1,14 +1,21 @@
 r"""The drives' free space: every fixed drive once a minute into a log, and the Windows drive's problems for the status.
 
-  logs\disks_YYYYMMDD.csv   timestamp, drive, free_gb, total_gb: a row per fixed drive a minute (about 100 KB a day
-                            for two drives). One drive a row, so drives can come and go without the columns changing.
+  logs\disks_YYYYMMDD.csv   timestamp, drive, free_gb, total_gb, page_gb: a row per fixed drive a minute (about
+                            100 KB a day for two drives). One drive a row, so drives can come and go without the
+                            columns changing. page_gb (1.6.0), on the Windows drive's row: the page file's size.
 
-The problems (the Windows drive only): less than disk_warn_gb free, or filling up fast: disk_drop_gb gone within the
-last hour AND, at that rate, under disk_warn_gb within SOON (a download, a build, an update unpacking). A drive with
-room to spare that swings by tens of GB (temporary files written and deleted all day) isn't in danger, and
-2026-10-23 showed it: a dozen phone alerts for that, from the drop alone. Once on, "filling up fast" stays on for
-HOLD after it's last true, so a swing doesn't make it flicker. Other drives are logged and charted, not judged: a
-data drive that's nearly full is often meant to be."""
+The Windows drive's problems: less than disk_warn_gb free; almost full, less than disk_full_gb (1.6.0: its own words,
+so it's told again: programs fail when a drive runs out, and on 2026-12-12 two did, twelve hours after the one "has
+only 3.8 GB free"); or filling up fast: disk_drop_gb gone within the last hour AND, at that rate, under disk_warn_gb
+within SOON (a download, a build, an update unpacking). A drive with room to spare that swings by tens of GB
+(temporary files written and deleted all day) isn't in danger, and 2026-10-23 showed it: a dozen phone alerts for
+that, from the drop alone. Once on, "filling up fast" stays on for HOLD after it's last true, so a swing doesn't make
+it flicker. From 1.6.0 it says what filled it, when that can be told: the page file growing (Windows' own, when
+programs ask for more memory than the PC has), or the program that wrote the most.
+
+The other drives (1.6.0): a problem below disk_warn_other_gb free (5; 0: never). They aren't watched for filling up:
+a data drive swings more, and one that's nearly full is often meant to be, but one with nothing left stops whatever
+writes to it."""
 import collections
 import csv
 import datetime as dt
@@ -21,7 +28,10 @@ import psutil
 from . import paths
 from .util import ensure_line_end, now_iso, open_log, parse_iso, prune
 
-COLUMNS = ["timestamp", "drive", "free_gb", "total_gb"]
+COLUMNS = ["timestamp", "drive", "free_gb", "total_gb", "page_gb"]
+FULL_GB = 2            # disk_full_gb's default: below it the Windows drive is "almost full"
+OTHER_GB = 5           # disk_warn_other_gb's default
+PAGE_GREW_GB = 2.0     # the page file grown this much while the drive filled: it's named as what filled it
 WINDOW = 3600          # seconds "filling fast" looks back
 SOON = 7200            # ... and how soon, at that rate, the drive must be headed under disk_warn_gb for it to count
 HOLD = 900             # seconds "filling fast" stays on after it was last true
@@ -47,8 +57,9 @@ def path_for(day):
     return os.path.join(paths.P.logs, "disks_%s.csv" % str(day).replace("-", ""))
 
 
-def read_rows(path):
-    """[(epoch, drive, free_gb, total_gb)] from a day's log (packed or not); damaged rows skipped."""
+def read_rows(path, page=False):
+    """[(epoch, drive, free_gb, total_gb)] from a day's log (packed or not); damaged rows skipped. With page, a fifth
+    field: the page file's size on the Windows drive's rows (None on the others, and before 1.6.0)."""
     out = []
     last = None
     try:
@@ -59,7 +70,8 @@ def read_rows(path):
                 t = parse_iso(row[0], last)
                 try:
                     if t:
-                        out.append((t, row[1], float(row[2]), float(row[3])))
+                        more = ((float(row[4]) if len(row) > 4 and row[4] != "" else None),) if page else ()
+                        out.append((t, row[1], float(row[2]), float(row[3])) + more)
                         last = t
                 except ValueError:
                     continue
@@ -75,19 +87,22 @@ class DiskWatch:
         self.drives = []
         self.listed = 0.0
         self.now = {}                           # drive -> (free GB, total GB): the latest look
-        self.history = collections.deque()      # (epoch, free GB) of the Windows drive over the last WINDOW seconds
+        self.history = collections.deque()      # (epoch, free GB, page file GB) of the Windows drive, the last WINDOW
+        self.page_gb = None                     # the page file's size at the latest look
+        self.writers = None                     # f(seconds) -> [(program, MB written)]: programs.ProgramLog.writers
         self.day = None
         self.noted = None                       # the last error written to the journal (each one once)
         self.fast = None                        # (text, until): "filling up fast", held on for HOLD
+        self.cause = None                       # what filled it, said once per spell (a problem is known by its words)
         self.seed()
 
     def seed(self):
         """The last hour from the log, so a restart doesn't forget a drop that's under way."""
         sysd, cutoff = system_drive(), time.time() - WINDOW
         for day in sorted({dt.date.fromtimestamp(cutoff), dt.date.today()}):
-            for t, drive, free, _total in read_rows(path_for(day)):
+            for t, drive, free, _total, page in read_rows(path_for(day), page=True):
                 if drive == sysd and t >= cutoff:
-                    self.history.append((t, free))
+                    self.history.append((t, free, page))
 
     def sample(self, now=None):
         now = now or time.time()
@@ -96,17 +111,19 @@ class DiskWatch:
                 self.drives = fixed_drives() or [system_drive()]
                 self.listed = now
             seen, rows, ts = {}, [], now_iso()
+            sysd = system_drive()
+            from .winapi import memory_now
+            self.page_gb = memory_now().get("page_gb")
             for d in self.drives:
                 try:
                     u = shutil.disk_usage(d + "\\")
                 except OSError:
                     continue
                 seen[d] = (round(u.free / 2**30, 2), round(u.total / 2**30, 1))
-                rows.append([ts, d, seen[d][0], seen[d][1]])
+                rows.append([ts, d, seen[d][0], seen[d][1], "" if d != sysd or self.page_gb is None else self.page_gb])
             self.now = seen
-            sysd = system_drive()
             if sysd in seen:
-                self.history.append((now, seen[sysd][0]))
+                self.history.append((now, seen[sysd][0], self.page_gb))
             while self.history and self.history[0][0] < now - WINDOW:
                 self.history.popleft()
             self.write(ts[:10], rows)
@@ -142,22 +159,47 @@ class DiskWatch:
             return []
         out = []
         warn = cfg.get("disk_warn_gb") or 10
-        if free < warn:
+        full = cfg.get("disk_full_gb", FULL_GB) or 0
+        if free < min(full, warn):
+            # (its own words, not "has only" with a smaller number: a notification knows a problem by its words)
+            out.append("%s is almost full: %.1f GB free. Programs fail when it runs out" % (sysd, free))
+        elif free < warn:
             out.append("%s has only %.1f GB free" % (sysd, free))
+        other = cfg.get("disk_warn_other_gb", OTHER_GB) or 0
+        for d, (d_free, d_total) in sorted(self.now.items()):
+            if d != sysd and other and d_total > 4 * other and d_free < other:
+                out.append("%s has only %.1f GB free" % (d, d_free))
         drop, fast = cfg.get("disk_drop_gb") or 0, None
         if drop > 0 and self.history and free >= warn:
-            t_hi, hi = max(self.history, key=lambda x: x[1])
+            t_hi, hi, *more = max(self.history, key=lambda x: x[1])
+            page_hi = more[0] if more else None
             gone, mins = hi - free, max(1.0, (now - t_hi) / 60)
             left = (free - warn) / (gone / mins) if gone > 0 else None      # minutes until under warn, at this rate
             if gone >= drop and left is not None and left * 60 <= SOON:
+                if self.cause is None:
+                    self.cause = self.what_filled(now - t_hi, page_hi)
                 fast = "%s is filling up fast: %.1f GB gone in %s; at that rate it's under %g GB free in about %s" % (
-                    sysd, gone, fmt_minutes(mins), warn, fmt_minutes(left))
+                    sysd, gone, fmt_minutes(mins), warn, fmt_minutes(left)) + self.cause
         if fast:
             self.fast = (fast, now + HOLD)
         elif self.fast and now < self.fast[1] and drop > 0 and free >= warn:
             fast = self.fast[0]                                              # (held on: no flicker)
         else:
-            self.fast = None
+            self.fast = self.cause = None
         if fast:
             out.append(fast)
         return out
+
+    def what_filled(self, seconds, page_before):
+        """A few words on what filled the drive over the last `seconds`, for the problem's end: the page file, when it
+        grew by PAGE_GREW_GB or more, else the program that wrote the most (a GB at least). "" when neither says."""
+        grew = self.page_gb - page_before if self.page_gb is not None and page_before is not None else 0
+        if grew >= PAGE_GREW_GB:
+            return (". The page file grew by %.1f GB: programs are asking for more memory than the PC has" % grew)
+        try:
+            top = self.writers(seconds, 1, 1024.0) if self.writers else []
+        except Exception:
+            top = []
+        if top:
+            return ". %s wrote the most: %.1f GB" % (top[0][0], top[0][1] / 1024)
+        return ""

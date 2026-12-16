@@ -46,6 +46,11 @@ FIND_SLOW_AFTER = 120.0
 RING = 12               # polls kept for the record of a switch (the seconds before it)
 WALL_DIP_V = 5.0        # a dip (or a rise) of the wall voltage: a reading this far from its usual (the median)
 WALL_BACK_V = 1.0       # a spell outside wall_range ends this far back inside it (whole volts flicker at an edge)
+READ_TRIES = 3          # asks of one report before the UPS counts as gone (a busy UPS misses one now and then)
+READ_RETRY_S = 0.15
+LOST_PROBLEM_S = 600.0  # a desktop's UPS not answering this long is a problem (ups.lost_problem_min; 0: never)
+FORGET_S = 7 * 86400.0  # ... and after this long it's no longer expected: it was taken away
+REMEMBER_AFTER = 90.0   # a run that finds no UPS this long after its start takes up the one the last run had
 
 # the HID Power Device class's usages (usb.org's "Usage Tables for HID Power Devices" 1.0): page 0x84, power device
 POWER = {0x02: "PresentStatus", 0x04: "UPS", 0x05: "PowerSupply", 0x10: "BatterySystem", 0x12: "Battery",
@@ -306,14 +311,19 @@ class Device:
     def get_feature(self, rid):
         """A feature report's bytes, asked of the UPS. Gone when it doesn't answer."""
         n = self.length[HIDP_FEATURE]
-        buf = (ctypes.c_ubyte * n)()
-        buf[0] = rid
-        if not _lib("hid").HidD_GetFeature(w.HANDLE(self.h), buf, n):
+        for attempt in range(READ_TRIES):
+            buf = (ctypes.c_ubyte * n)()
+            buf[0] = rid
+            if _lib("hid").HidD_GetFeature(w.HANDLE(self.h), buf, n):
+                return buf
             err = ctypes.get_last_error()
-            if err in (1167, 2, 6, 21, 31, 1617):          # not connected, gone, bad handle, not ready, failed
-                raise Gone("the UPS stopped answering (%d)" % err)
-            return None
-        return buf
+            if err not in (1167, 2, 6, 21, 31, 1617):      # not connected, gone, bad handle, not ready, failed
+                return None
+            if attempt + 1 < READ_TRIES:                   # (1.6.0: one miss isn't the UPS gone)
+                time.sleep(READ_RETRY_S)
+        e = Gone("the UPS stopped answering (%d)" % err)
+        e.report, e.code = rid, err
+        raise e
 
     def parse(self, rtype, buf):
         """[(field, value)] for one report's bytes: a value in its unit, a flag as True / False."""
@@ -392,6 +402,15 @@ def find():
             return d
         d.close()
     return None
+
+
+def listed():
+    """Does Windows list a UPS on USB now (whether or not it answers)? An unplugged cable or a UPS turned off isn't
+    listed; one that's listed and silent is the UPS's own trouble."""
+    try:
+        return any(top_usage(path) in ((0x84, 0x04), (0x84, 0x05)) for path in hid_paths())
+    except Exception:
+        return None
 
 
 # what the values say -----------------------------------------------------------------------------------------------
@@ -494,6 +513,17 @@ def fmt_secs(s):
     if s < 3600:
         return "%d min %02d s" % (s // 60, s % 60)
     return "%d h %02d min" % (s // 3600, (s % 3600) // 60)
+
+
+def fmt_long(s):
+    """A length of time in one coarse unit ("12 min", "3 h", "2 days"): for a problem's words, which a notification
+    knows by them with the number taken out, and which shouldn't change every second."""
+    s = max(0.0, s)
+    if s < 3600:
+        return "%d min" % (s // 60)
+    if s < 2 * 86400:
+        return "%d h" % (s // 3600)
+    return "%d days" % (s // 86400)
 
 
 # the wall voltage (1.5.0) --------------------------------------------------------------------------------------------
@@ -645,12 +675,18 @@ class RuntimeLog:
 class UpsWatch:
     """The UPS, for the service: its threads, its log, its records, and what the status and the page show."""
 
-    def __init__(self, jrnl, keep_days, finder=find, clock=time.time, portable=None):
+    def __init__(self, jrnl, keep_days, finder=find, clock=time.time, portable=None, lost_problem_s=LOST_PROBLEM_S,
+                 lister=listed, seen_path=None):
         from .sensors import CsvLogger
         self.jrnl = jrnl
         self.keep_days = keep_days
         self.finder = finder
         self.clock = clock
+        self.lost_problem_s = lost_problem_s    # (0: a UPS that doesn't answer is never a problem)
+        self.lister = lister
+        self.seen_path = seen_path              # state\ups_seen.json: the UPS this PC has, for the next run (None: none)
+        self.remembered = self._load_seen()
+        self.lost_listed = None                 # while lost: does Windows still list it (None: not known)
         self.lock = threading.Lock()
         self.dev = None
         self.info = {}
@@ -687,12 +723,13 @@ class UpsWatch:
             if not self.dev:
                 self._connect(stop)
                 if not self.dev:
+                    self._still_lost(began)
                     stop.wait(FIND_S if self.info or self.clock() - began < FIND_SLOW_AFTER else FIND_SLOW_S)
                     continue
             try:
                 self.poll()
             except Gone as e:
-                self._lost(str(e))
+                self._lost(str(e), e)
                 continue
             except Exception as e:
                 self.error = ("%s: %s" % (type(e).__name__, e))[:200]
@@ -726,7 +763,9 @@ class UpsWatch:
                     self.runtime.save()
                 self.runtime = RuntimeLog(paths.P.ups_runtime, self.info.get("serial"))
             was_lost = self.lost_at
-            self.connected_at, self.lost_at, self.error = now, None, None
+            self.connected_at, self.lost_at, self.error, self.lost_listed = now, None, None, None
+            self.remembered = None
+            self._save_seen(now, None)
             self.jrnl.write("ups", {"event": "connected", "maker": self.info.get("maker"),
                                     "model": self.info.get("model"), "serial": self.info.get("serial"),
                                     "nominal_va": first.get("nominal_va"), "nominal_w": first.get("nominal_w"),
@@ -747,17 +786,82 @@ class UpsWatch:
             self._portable = bool(winapi.is_portable())
         return self._portable
 
-    def _lost(self, why):
+    def _lost(self, why, error=None):
         now = self.clock()
+        fresh = bool(self.dev and not self.lost_at)
+        still = self._listed() if fresh else None        # (asked outside the lock: it looks at every USB HID device)
         with self.lock:
-            if self.dev and not self.lost_at:
+            if fresh:
+                # (1.6.0) "listed": Windows still lists it, so it's connected and silent; not listed, its cable was
+                # pulled or it was turned off. "report": the one it didn't answer.
+                self.lost_listed = still
                 self.jrnl.write("ups", {"event": "not answering", "why": why, "model": self.info.get("model"),
-                                        "laptop": self.laptop() or None})
+                                        "laptop": self.laptop() or None, "listed": still,
+                                        "report": getattr(error, "report", None)})
                 self.lost_at = now
+                self._save_seen(now, now)
             self.reading = dict(self.reading, on_battery=None)
             self.on_battery_since = None
         self._close()
         self.changed.set()
+
+    def _listed(self):
+        try:
+            return self.lister()
+        except Exception:
+            return None
+
+    # the UPS this PC has, from one run to the next (1.6.0) ---------------------------------------------------------
+
+    def _load_seen(self):
+        """What the last run knew of this PC's UPS: {"maker", "model", "serial", "seen_at", "lost_at"}, or None."""
+        if not self.seen_path:
+            return None
+        try:
+            with open(self.seen_path, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return d if isinstance(d, dict) and isinstance(d.get("seen_at"), (int, float)) else None
+
+    def _save_seen(self, seen_at, lost_at):
+        if not self.seen_path:
+            return
+        from .util import write_json
+        try:
+            if seen_at is None:
+                if os.path.exists(self.seen_path):
+                    os.remove(self.seen_path)
+                return
+            write_json(self.seen_path, dict({k: self.info.get(k) for k in ("maker", "model", "serial")},
+                                            seen_at=round(seen_at, 1), lost_at=round(lost_at, 1) if lost_at else None))
+        except OSError as e:
+            self.error = ("remembering the UPS: %s: %s" % (type(e).__name__, e))[:200]
+
+    def _still_lost(self, began):
+        """No UPS found at this look. A run that has seen none takes up the one the last run had (a restart with its
+        cable out must not make it vanish from the page and the status); one lost for FORGET_S is no longer expected."""
+        now = self.clock()
+        if not self.info and self.remembered and now - began >= REMEMBER_AFTER:
+            r, self.remembered = self.remembered, None
+            since = r.get("lost_at") or r["seen_at"]
+            if now - since < FORGET_S:
+                with self.lock:
+                    self.info = {k: r.get(k) for k in ("maker", "model", "serial")}
+                    self.lost_at = since
+                    self.lost_listed = self._listed()
+                self.changed.set()
+            else:
+                self._save_seen(None, None)
+        elif self.info and self.lost_at and now - self.lost_at >= FORGET_S:
+            with self.lock:
+                self.jrnl.write("ups", {"event": "forgotten", "model": self.info.get("model"),
+                                        "after_s": round(now - self.lost_at, 1)})
+                self.info, self.lost_at, self.lost_listed, self.reading = {}, None, None, {}
+            self._save_seen(None, None)
+            self.changed.set()
+        elif self.info and self.lost_at:
+            self.lost_listed = self._listed()
 
     def _close(self):
         dev, self.dev = self.dev, None
@@ -956,6 +1060,12 @@ class UpsWatch:
         writes last must still say what the UPS said.)"""
         return bool(self.info) and self.connected_at is not None and self.lost_at is None
 
+    def lost_why(self):
+        """Why it isn't read, in a few words, from whether Windows still lists it."""
+        if self.lost_listed:
+            return "it's connected, but doesn't answer"
+        return "its USB cable is unplugged, or it's turned off"
+
     def view(self):
         """state\\status.json's "ups": None when no UPS has been seen in this run."""
         if not self.info:
@@ -973,7 +1083,7 @@ class UpsWatch:
                         "wall_range": wall_range(r.get("nominal_input_v"), r.get("input_v")),
                         "wall_spell": dict(self.wall, since=iso_at(self.wall["since"])) if self.wall else None,
                         "runtime": self.runtime.view(r.get("load_w")) if self.runtime else None,
-                        "laptop": self.laptop()})
+                        "laptop": self.laptop(), "listed": self.lost_listed if self.lost_at else None})
         return out
 
     def state_word(self):
@@ -985,8 +1095,15 @@ class UpsWatch:
         return "on battery" if self.reading.get("on_battery") else "on wall power"
 
     def problems(self):
-        """What needs a person, in words (a switch to battery isn't one: it has notifications of its own)."""
+        """What needs a person, in words (a switch to battery isn't one: it has notifications of its own). From 1.6.0
+        a desktop's UPS that hasn't answered for lost_problem_s is one: a power-off then has no UPS reading, which is
+        what it's read for (2026-12-12: 16 hours with its cable out, and only a line on the Events tab). Not on a
+        laptop, whose UPS leaves with its dock."""
         if not self.answering():
+            lost, now = self.lost_at, self.clock()
+            if lost and self.lost_problem_s and now - lost >= self.lost_problem_s and not self.laptop():
+                return ["The UPS isn't being read: %s (for %s). A power-off now would have no UPS reading" % (
+                    self.lost_why(), fmt_long(now - lost))]
             return []
         r = self.reading
         flags, out = set(flag_words(r)), []

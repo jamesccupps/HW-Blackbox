@@ -14,7 +14,7 @@ from . import paths
 from .util import read_json, write_json
 
 HOST = socket.gethostname()
-LIVE = ("ports", "home_assistant", "dashboard", "disk_warn_gb", "disk_drop_gb")
+LIVE = ("ports", "home_assistant", "dashboard", "disk_warn_gb", "disk_drop_gb", "disk_full_gb", "disk_warn_other_gb")
 
 
 def slug(text):
@@ -47,14 +47,19 @@ def defaults():
                            "ups_entities": "sensor.%s_ups" % slug(HOST)},
         # A UPS on USB, read (never written: ups.py) when there is one: its log (logs\ups_*.csv) kept keep_days; its
         # readings sent to Home Assistant as sensors of their own when that's on and home_assistant is true.
-        "ups": {"enabled": True, "keep_days": 183, "home_assistant": True},
+        # lost_problem_min: a desktop's UPS that hasn't answered this long is a problem (0: never; a laptop's never is).
+        "ups": {"enabled": True, "keep_days": 183, "home_assistant": True, "lost_problem_min": 10},
         # The page. "milestones": [{"at": "2026-10-08T19:03:00", "text": "..."}], marked on the charts.
         "dashboard": {"enabled": True, "port": 9070, "milestones": []},
         # The Windows drive: a problem below disk_warn_gb free, or when it loses disk_drop_gb within an hour and at that
         # rate would be under disk_warn_gb within two hours (filling up fast). Every fixed drive's free space is logged
         # every minute (logs\disks_*.csv).
+        # From 1.6.0: below disk_full_gb it's "almost full" (told again, in its own words), and any other fixed drive
+        # is a problem below disk_warn_other_gb free (0: the other drives are never one).
         "disk_warn_gb": 10,
         "disk_drop_gb": 10,
+        "disk_full_gb": 2,
+        "disk_warn_other_gb": 5,
         # The page asks GitHub once a day whether there's a newer release, and offers it (installed only when someone
         # clicks Update and says yes to Windows' admin prompt). false: never asks.
         "updates": {"check": True},
@@ -80,8 +85,9 @@ def _fits(default, val):
 EITHER = {("sensors", "lhm_gpu"): (str, bool)}
 RANGES = {("sensors", "keep_days"): (1, 3650), ("sensors", "rails_keep_days"): (1, 3650),
           ("events", "keep_days"): (1, 3650), ("ports", "down_after_min"): (0, 1440), ("dashboard", "port"): (1, 65535),
-          ("ups", "keep_days"): (1, 3650),
-          ("disk_warn_gb",): (0, 1 << 20), ("disk_drop_gb",): (0, 1 << 20)}
+          ("ups", "keep_days"): (1, 3650), ("ups", "lost_problem_min"): (0, 100000),
+          ("disk_warn_gb",): (0, 1 << 20), ("disk_drop_gb",): (0, 1 << 20),
+          ("disk_full_gb",): (0, 1 << 20), ("disk_warn_other_gb",): (0, 1 << 20)}
 RAILS_MIN = 0.05
 
 
