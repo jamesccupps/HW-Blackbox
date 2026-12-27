@@ -779,7 +779,8 @@ TABS.overview = {every: 5000, async load() {
   ].join("");
   for (const c of $$("#ov-now .card")) if (!$(".reading, .dim", c)) c.insertAdjacentHTML("beforeend", `<div class="dim">No readings${h.sensOk ? " from this part" : " yet"}</div>`);
   // power-offs, disks, this PC
-  const po = o.power_offs || [];
+  // (1.6.1: the ones to chase; those with a cause of their own are counted apart)
+  const allPo = o.power_offs || [], po = allPo.filter(p => p.counts !== false), explained = allPo.length > po.length;
   const lastPo = po.filter(p => p.went_down).slice(-1)[0];
   const lastT = lastPo ? isoT(lastPo.went_down) : null;
   const mark = latestMilestone(o.milestones, now);
@@ -794,6 +795,7 @@ TABS.overview = {every: 5000, async load() {
   $("#ov-more").innerHTML =
     `<div class="card"><h3>Power-offs<span class="right"><a href="#power">details</a></span></h3>` +
       `<div class="reading"><span class="l">Caught${since0 ? " since " + since0 : ""}</span><span class="r">${po.length}</span></div>` +
+      (explained ? `<div class="reading"><span class="l">With a known cause</span><span class="r" title="A sleep it never woke from, the power button held down, or one you marked as your own doing: not counted below">${allPo.length - po.length} more</span></div>` : "") +
       (lastPo ? `<div class="reading"><span class="l">Last</span><span class="r">${fmtDateTime(lastT, true)}</span></div><div class="reading"><span class="l">That was</span><span class="r">${fmtAgo(now - lastT)}</span></div>`
         // (one with no readings before it, as when it came before HW Blackbox was installed: when the PC came back)
         : po.length && isoT(po[po.length - 1].boot) ? `<div class="reading"><span class="l">Last</span><span class="r" title="No readings from before it: this is when the PC came back on">before ${fmtDateTime(isoT(po[po.length - 1].boot), true)}</span></div>` : "") +
@@ -1303,17 +1305,17 @@ TABS.power = {every: 5000, async load() {
     const t = isoT(p.went_down), b = isoT(p.boot);
     while (mi < marks.length && (t || b) < marks[mi].t) rows.push(markRow(marks[mi++]));
     const r = p.last_rails || {};
-    rows.push(`<tr><td class="mono">${t ? fmtDateTime(t, true) : `<span class="dim">unknown</span>${p.windows_estimate ? ` <span class="dim">(Windows guessed ${esc(p.windows_estimate)})</span>` : ""}`}</td>` +
+    rows.push(`<tr${p.counts === false ? ' class="dim"' : ""}><td class="mono">${t ? fmtDateTime(t, true) : `<span class="dim">unknown</span>${p.windows_estimate ? ` <span class="dim">(Windows guessed ${esc(p.windows_estimate)})</span>` : ""}`}</td>` +
       `<td class="mono">${b ? fmtDateTime(b, true) : "–"}</td><td class="num">${p.gap_s != null ? fmtDur(p.gap_s) : "–"}</td>` +
       ["v12_v", "v5_v", "v33_v", "vcore_v"].map(k => `<td class="num">${r[k] != null ? r[k].toFixed(3) : "–"}</td>`).join("") +
       `<td class="num">${r.cpu_power_w != null ? r.cpu_power_w.toFixed(1) + " W" : "–"}</td><td class="num">${r.cpu_temp_c != null ? r.cpu_temp_c.toFixed(1) + " °C" : "–"}</td>` +
-      `<td><a href="#incidents" data-open="power|${esc(p.report)}">${esc(p.report)}</a></td></tr>`);
-    if (p.why || p.battery || p.ups) rows.push(`<tr><td colspan="10" class="muted" style="white-space:normal;padding-top:0">↳ ${esc([p.why ? p.why[0].toUpperCase() + p.why.slice(1) : "Windows recorded no reason", p.battery ? "battery " + p.battery : "", p.ups ? "UPS: " + p.ups : ""].filter(Boolean).join(" · "))}</td></tr>`);
+      `<td><a href="#incidents" data-open="power|${esc(p.report)}">${esc(p.report)}</a> <button class="btn" data-mine="${esc(p.report)}" data-on="${p.mine ? "" : "1"}" style="padding:0 8px;margin-left:6px" title="${p.mine ? "Count it again" : "You held the button, or cut its power yourself: leave it out of the count"}">${p.mine ? "Count it" : "I did this"}</button></td></tr>`);
+    if (p.why || p.battery || p.ups || p.mine) rows.push(`<tr><td colspan="10" class="muted" style="white-space:normal;padding-top:0">↳ ${p.counts === false ? `<b>Not counted${p.mine ? ": you did this" : ""}.</b> ` : ""}${esc([p.why ? p.why[0].toUpperCase() + p.why.slice(1) : "Windows recorded no reason", p.battery ? "battery " + p.battery : "", p.ups ? "UPS: " + p.ups : ""].filter(Boolean).join(" · "))}</td></tr>`);
   }
   while (mi < marks.length) rows.push(markRow(marks[mi++]));     // (the changes older than every power-off)
   if (!po.length) rows.unshift(`<tr><td colspan="10" class="dim" style="white-space:normal">None caught. When the PC loses power or switches off without shutting down, a row appears here with the readings just before, and a report.</td></tr>`);
   $("#p-table tbody").innerHTML = rows.join("");
-  const last = po.find(p => p.went_down);
+  const last = po.find(p => p.went_down && p.counts !== false), counted = po.filter(p => p.counts !== false).length;
   const lastT = last ? isoT(last.went_down) : null;
   const first = overview.first_log ? fmtDate(isoT(overview.first_log.slice(0, 4) + "-" + overview.first_log.slice(4, 6) + "-" + overview.first_log.slice(6, 8) + "T00:00:00")) : null;
   const mark = latestMilestone(overview.milestones, Date.now() / 1000);
@@ -1324,7 +1326,7 @@ TABS.power = {every: 5000, async load() {
   // (1.6.0) the pattern and the last change in the service's own sentences, and this PC's setup
   const pat = overview.power_pattern, setup = overview.setup;
   const lines = (pat && pat.lines) || [];
-  redraw($("#p-summary"), `${po.length} caught${first ? " since " + first : ""}.` + (lastT ? ` The last: ${fmtDateTime(lastT, true)}, ${fmtAgo(Date.now() / 1000 - lastT)}.` : "") +
+  redraw($("#p-summary"), `${po.length} caught${first ? " since " + first : ""}${counted < po.length ? `, ${counted} of them with no known cause` : ""}.` + (lastT ? ` The last${counted < po.length ? " of those" : ""}: ${fmtDateTime(lastT, true)}, ${fmtAgo(Date.now() / 1000 - lastT)}.` : "") +
     (!lines.length && mark && lastT && lastT < mark.t ? ` <span class="good-t">None since the change on ${fmtDate(mark.t)} (${esc(mark.text)}), ${fmtDur(Date.now() / 1000 - mark.t)} ago.</span>${spread}` : "") +
     (lines.length ? `<ul style="margin:6px 0 0 18px;padding:0">${lines.map(l => `<li>${esc(l)}</li>`).join("")}</ul>` : "") +
     (setup && setup.lines && setup.lines.length ? `<div style="margin-top:6px"><b>This PC's setup:</b> ${setup.lines.map(esc).join(" · ")}</div>` : ""));
@@ -1350,8 +1352,16 @@ $("#tab-power").addEventListener("click", async e => {
     if (!text) { $("#p-mark-msg").textContent = "Say what changed."; return; }
     if (await markChange("/api/milestones/add", {text, at: at ? new Date(at).getTime() / 1000 : null})) { $("#p-mark-text").value = ""; $("#p-mark-at").value = ""; markForm(false); }
   } else {
-    const x = e.target.closest("[data-unmark]");
+    const x = e.target.closest("[data-unmark]"), own = e.target.closest("[data-mine]");
     if (x) markChange("/api/milestones/remove", {id: x.dataset.unmark});
+    else if (own) {
+      own.disabled = true;
+      try {
+        const r = await post("/api/poweroffs/mine", {report: own.dataset.mine, on: !!own.dataset.on});
+        if (r.error) throw new Error(r.error);
+        await header(); TABS.power.render(); diagLook();
+      } catch (err) { own.disabled = false; $("#p-mark-msg").textContent = "Not saved: " + (err.message || err); }
+    }
   }
 });
 $("#p-mark-text").addEventListener("keydown", e => { if (e.key === "Enter") $("#p-mark-save").click(); else if (e.key === "Escape") markForm(false); });
@@ -1369,13 +1379,17 @@ let eHours = 48, eGroup = "", eData = null, eOpen = new Set();
 let eAt = null, eAtProgs = null;
 const AROUND = 1800;
 segment($("#e-range"), b => { eHours = +b.dataset.h; if (eAt) { eAt = null; history.replaceState(null, "", "#events"); } TABS.events.load(); });
-segment($("#e-group"), b => { eGroup = b.dataset.g; TABS.events.render(); });
+segment($("#e-group"), b => {
+  const ask = (eGroup === "ports") !== (b.dataset.g === "ports");      // (the ports' own list is asked for: a long range leaves most out)
+  eGroup = b.dataset.g;
+  if (ask) TABS.events.load().catch(offline); else TABS.events.render();
+});
 $("#e-search").addEventListener("input", () => TABS.events.render());
 TABS.events = {every: 15000, async load() {
   if (eAt) {
     eData = await api(`/api/events?start=${eAt - AROUND}&end=${eAt + AROUND}&limit=3000`);
     if (!eAtProgs || eAtProgs.for !== eAt) eAtProgs = Object.assign(await api(`/api/programs_at?t=${eAt}`), {for: eAt});
-  } else eData = await api(`/api/events?hours=${eHours}&limit=3000`);
+  } else eData = await api(`/api/events?hours=${eHours}&limit=1500${eGroup === "ports" ? "&group=ports" : ""}`);
   if (!selecting($("#e-table"))) this.render();
 }, render() {
   if (!eData) return;
@@ -1406,7 +1420,8 @@ TABS.events = {every: 15000, async load() {
   });
   if (!marked) rows.push(mark());
   redraw($("#e-table tbody"), rows.join("") || `<tr><td colspan="3" class="dim">Nothing in this range.</td></tr>`, "data-id");
-  $("#e-info").textContent = `${list.length.toLocaleString()} of ${eData.total.toLocaleString()} records` + (list.length > 1500 ? " (the newest 1,500 shown)" : "");
+  $("#e-info").textContent = `${list.length.toLocaleString()} of ${eData.total.toLocaleString()} records` + (list.length > 1500 ? " (the newest 1,500 shown)" : "") +
+    (eData.ports_left_out && eGroup !== "ports" ? ` · ${eData.ports_left_out.toLocaleString()} older port lines left out (Ports has them)` : "");
 }};
 $("#e-table").addEventListener("click", e => {
   const tr = e.target.closest("tr.ev"); if (!tr) return;
@@ -1556,7 +1571,7 @@ function renderCpuHistory() {
     const on = sel.includes(p.name), c = color(p.name);
     const w = `<span class="mono dim">${p.peak_at ? (d.end - d.start > 86400 ? fmtDateTime(p.peak_at) : fmtTime(p.peak_at, false)) : "–"}</span>`;
     return `<tr data-prog="${esc(p.name)}" tabindex="0" aria-pressed="${on}" class="pick" title="${on ? "On the chart: click to take it off" : "Click to put it on the chart"}">` +
-      `<td><span class="swd" style="border-color:${c};background:${on ? c : "transparent"}"></span>${esc(p.name)}</td>` +
+      `<td><span class="swd" style="border-color:${c};background:${on ? c : "transparent"}"></span>${esc(p.name)}${p.script ? ` <span class="dim" title="${esc(p.cmd)}">${esc(p.script)}</span>` : ""}</td>` +
       m.cells(p, w).map((x, i) => `<td${m.cols[i] === "When" ? "" : ' class="num"'}>${x}</td>`).join("") +
       `<td class="barcell"><div class="hbar" style="width:${((m.bar(p) || 0) / maxBar * 100).toFixed(1)}%${d.metric === "mem" || d.metric === "vram" ? ";background:var(--violet)" : ""}"></div></td></tr>`;
   }).join("") || `<tr><td colspan="${m.cols.length + 2}" class="dim" style="white-space:normal">No programs logged in this range yet.</td></tr>`, "data-prog");

@@ -682,18 +682,21 @@ def disk_low_spells(week, drive, limit, now):
     """The Windows drive's stretches under `limit` in the last week (diagnose.disk_spells), each with what filled it
     where that can be told: "page_grew" (GB the page file grew in the hour up to its lowest point) and "writers"
     ([(program, MB)] that wrote the most in that hour, a GB at least)."""
-    from .. import diagnose
+    from .. import diagnose, programs
     ts, vals = week.get(drive) or ([], [])
     spells = diagnose.disk_spells(ts, vals, limit)
     for s in spells[-6:]:
         a, b = s["lowest_t"] - 3600, s["lowest_t"] + 60
         pages = [p for _t, p in page_series(a, b)]
         s["page_grew"] = round(max(pages) - pages[0], 1) if len(pages) > 1 else None
-        wrote = collections.Counter()
+        wrote, cmds = collections.Counter(), {}
         for r in program_rows(a, b):
             if r[11] and r[2] not in ("(all)", "System interrupts"):
                 wrote[r[2]] += r[11]
-        s["writers"] = [(n, round(v)) for n, v in wrote.most_common(3) if v >= 1024]
+                if r[13] and r[11] > cmds.get(r[2], (0, None))[0]:
+                    cmds[r[2]] = (r[11], r[13])
+        s["writers"] = [(programs.named(n, cmds.get(n, (0, None))[1]), round(v)) for n, v in wrote.most_common(3)
+                        if v >= 1024]
     return spells
 
 
@@ -755,7 +758,7 @@ def api_programs(q):
       mem    private memory, MB; vram: dedicated graphics memory, MB. Levels, not rates: a bucket's value is the
              average of its minutes, and the leaders are the biggest at their peak. "change" is the last minute's
              value less the first's: how much it grew."""
-    from ..programs import ALL
+    from ..programs import ALL, script_of
     metric = q.get("metric") if q.get("metric") in METRICS else "cpu"
     col, unit = METRICS[metric]
     rate = metric in ("cpu", "gpu")
@@ -799,6 +802,9 @@ def api_programs(q):
         s["minutes"] += 1
         if level(v, secs) > s["peak"]:
             s["peak"], s["peak_at"] = level(v, secs), t
+        cmd = r[13] if metric == "write" else r[10] if metric == "mem" else None
+        if cmd and v >= s.get("cmd_of", 0):          # (the process behind its biggest minute: 1.6.1)
+            s["cmd"], s["cmd_of"] = cmd, v
         if s["first"] is None:
             s["first"] = v
         s["last"], s["last_t"] = v, t
@@ -811,6 +817,8 @@ def api_programs(q):
     out = []
     for p, s in stats.items():
         e = {"name": p, "minutes": s["minutes"], "peak_at": s["peak_at"]}
+        if s.get("cmd"):
+            e["cmd"], e["script"] = s["cmd"], script_of(s["cmd"])
         if rate:
             e["avg"] = show(s["sum"] / logged, metric == "cpu") if logged else None
             e["peak"] = show(s["peak"], metric == "cpu")
@@ -1010,8 +1018,11 @@ def api_rails(q):
 
 def power_offs():
     """Every power-off caught, from the incident reports: when it went down (the newest sample row in the report),
-    when it came back, the gap, and the last rails row."""
-    out = []
+    when it came back, the gap, and the last rails row; how it went ("cause": diagnose.cause_of), whether this user
+    said it was their own doing ("mine"), and whether it counts in the pattern ("counts")."""
+    from ..diagnose import cause_of, counts
+    from ..ups import LOST_INSIDE
+    out, mine = [], my_power_offs()
     try:
         names = sorted(f for f in os.listdir(paths.P.incidents) if POWEROFF_NAME.match(f))
     except OSError:
@@ -1038,18 +1049,23 @@ def power_offs():
             died = m.group(1).replace(" ", "T")
         m = re.search(r"Booted at:\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d%s)" % OFFSET, text)
         boot = m.group(1).replace(" ", "T") if m else None
+        early = 2 if boot else 15       # (minutes: the older reports' record was written up to that long after the boot)
         if not boot:                    # (older reports are named by Windows' 6008 record, written at the boot)
             boot = dt.datetime.strptime(name[9:24], "%Y%m%d_%H%M%S").isoformat()
         est = re.search(r"previous system shutdown at ([\d:]+ [AP]M)", text)
         # how it went off (Windows' Kernel-Power 41 record): in the report since 1.0.9, looked up once for older ones
         m = re.search(r"^Why:\s+(.+?)\s+\(Windows'", text, re.MULTILINE)
-        why = m.group(1) if m else WHY_41.get(name)
+        said = m.group(1) if m else None
+        # (1.6.1: "held down" in a report written before it may be a short press that put the PC to sleep: asked of
+        # Windows' record again, while it still has it)
+        doubt = said == "the power button was held down (a forced power-off)"
+        why = said if said and not doubt else WHY_41.get(name)
         if why is None:
             try:
-                why = poweroff.why_near(dt.datetime.fromisoformat(boot))
+                why = poweroff.why_near(dt.datetime.fromisoformat(boot), early=early)
             except Exception:
                 why = ""
-            WHY_41[name] = why
+            why = WHY_41[name] = why or said or ""
         m = re.search(r"^Battery:\s+(.+?)\s+\(the last", text, re.MULTILINE)
         battery = m.group(1) if m else None
         m = re.search(r"^UPS:\s+(.+)$", text, re.MULTILINE)           # (1.3.0: a UPS on USB)
@@ -1060,11 +1076,46 @@ def power_offs():
             rails = {k: (float(x) if x else None) for k, x in zip(RAILS, v)}
         b, d = epoch(boot), epoch(died) if died else None
         # (no gap when the boot reads earlier than the last row: the clock was set back, and the report says so)
-        out.append({"report": name, "boot": boot, "went_down": died,
-                    "gap_s": round(b - d, 1) if b and d and b >= d else None,
-                    "windows_estimate": est.group(1) if est else None, "last_rails": rails, "why": why or None,
-                    "battery": battery, "ups": ups})
+        p = {"report": name, "boot": boot, "went_down": died,
+             "gap_s": round(b - d, 1) if b and d and b >= d else None,
+             "windows_estimate": est.group(1) if est else None, "last_rails": rails, "why": why or None,
+             "battery": battery, "ups": ups, "mine": name in mine}
+        p["cause"], p["counts"] = cause_of(p), counts(p)
+        if ups and p["cause"] in ("sleep", "button"):       # (its cause is known: the UPS doesn't say where to look)
+            p["ups"] = ups.replace(LOST_INSIDE, ": it didn't run on battery")
+        out.append(p)
     return out
+
+
+MY_POWER_OFFS = "power_offs.json"       # in the user's own folder: {report: when they said "I did this"}
+
+
+def my_power_offs():
+    """The power-offs this page's user marked as their own doing (the Power tab's "I did this")."""
+    folder = my_folder()
+    got = read_json(os.path.join(folder, MY_POWER_OFFS)) if folder else None
+    return {k: v for k, v in got.items() if POWEROFF_NAME.fullmatch(str(k))} if isinstance(got, dict) else {}
+
+
+def post_power_off_mine(body):
+    """Mark a power-off as the user's own doing (or not any more): left out of the count and of Diagnose. Kept in
+    their own folder; the report itself isn't touched."""
+    folder = my_folder()
+    if not folder:
+        return {"error": "This user's folder isn't there yet: the service makes it at sign-in"}
+    name, on = str(body.get("report") or ""), body.get("on")
+    if not isinstance(on, bool) or not POWEROFF_NAME.fullmatch(name) or \
+            not os.path.isfile(os.path.join(paths.P.incidents, name)):
+        return {"error": "That isn't one of the power-off reports"}
+    mine = my_power_offs()
+    if on:
+        mine[name] = iso_at(time.time())
+    else:
+        mine.pop(name, None)
+    write_json(os.path.join(folder, MY_POWER_OFFS), mine, indent=1)
+    for key in ("power_offs", "power_stats", "diagnose"):
+        _cache.pop(key, None)
+    return {"ok": True}
 
 
 WHY_41 = {}             # report -> how it went off, for the reports that don't say (a record that can't change)
@@ -1128,7 +1179,23 @@ def api_events(q):
         d += dt.timedelta(days=1)
     out.sort(key=lambda e: e["t"])
     out = merge_brief_ports(out)
-    return {"events": out[-limit:], "hours": hours, "total": len(out), "start": cutoff, "end": min(upto, now)}
+    if q.get("group") == "ports":
+        out = [e for e in out if e["group"] == "ports"]
+    total = len(out)
+    out, left = thin_ports(out, limit)
+    return {"events": out[-limit:], "hours": hours, "total": total, "start": cutoff, "end": min(upto, now),
+            "ports_left_out": left}
+
+
+def thin_ports(events, limit):
+    """(the events, how many were left out): over the limit, plain port lines go first, the oldest first. Until 1.6.1
+    the limit cut the oldest of everything, and on a PC whose AI server opens a port of its own hundreds of times a day
+    "30 days" reached back 4: 1,340 of its 1,500 lines were ports. (Asked for "ports", they're all there is.)"""
+    over = len(events) - limit
+    if over <= 0:
+        return events, 0
+    drop = set([i for i, e in enumerate(events) if e["group"] == "ports" and e["level"] == "info"][:over])
+    return [e for i, e in enumerate(events) if i not in drop], len(drop)
 
 
 BRIEF_PORT_S = 600             # a port opened and closed again within this is one line on the Events tab
@@ -1711,6 +1778,7 @@ POSTS = {"/api/update/install": lambda body: update.launch(),
          # (1.6.0) the user's own marks, in their own folder; and the settings, changed in a window of their own
          "/api/milestones/add": post_milestone,
          "/api/milestones/remove": post_milestone_remove,
+         "/api/poweroffs/mine": post_power_off_mine,
          "/api/settings/change": lambda body: update.launch_elevated(
              "settings", "the settings", "change them with: python -m hwblackbox settings, as admin"),
          "/api/homeassistant/setup": lambda body: update.launch_elevated(

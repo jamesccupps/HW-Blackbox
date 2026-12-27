@@ -1183,10 +1183,15 @@ def _num(v):
         return None
 
 
-def verdict(rows, recs, last, after):
+LOST_INSIDE = ": it didn't run on battery, so the power was lost inside the PC (its power supply, or the board)"
+RECHARGED_S = 900.0     # off for longer than this, a full battery after the boot says little: it had time to charge
+
+
+def verdict(rows, recs, last, after, gap=None, why=""):
     """The report's one line on the UPS: what it said up to the gap, and its battery after the boot. rows: its log's
     last rows before the boot (parse_row's), recs: its records from before the gap, last: the PC's last reading (the
-    gap's start, epoch), after: a reading taken after the boot (or None)."""
+    gap's start, epoch), after: a reading taken after the boot (or None); gap: how long it was off (s); why: how it
+    went off, when that's known (poweroff.why_41): then the UPS isn't used to say where the power was lost."""
     switch = [r for r in recs if r.get("event") == "on battery"]
     back = [r for r in recs if r.get("event") == "back on wall power"]
     lastrow = rows[-1] if rows else None
@@ -1217,9 +1222,14 @@ def verdict(rows, recs, last, after):
                      "to report" % ("%d %%" % charge if charge is not None else "?", ", charging" if "charging" in flags
                                     else ""))
         elif charge is not None:
-            text += ("; after the boot its battery read %d %%%s: it didn't run on battery, so the power was lost "
-                     "inside the PC (its power supply, or the board)" % (charge, ", fully charged"
-                                                                         if "fully charged" in flags else ""))
+            text += "; after the boot its battery read %d %%%s" % (charge, ", fully charged" if "fully charged" in flags
+                                                                   else "")
+            if gap is not None and gap > RECHARGED_S:
+                text += ", but with the PC off for %s it had time to charge again" % fmt_secs(gap)
+            elif why and not why.startswith("Windows crashed"):
+                text += ": it didn't run on battery"
+            else:
+                text += LOST_INSIDE
     return text
 
 
@@ -1227,7 +1237,7 @@ def _fmt_v(v):
     return ("%g" % v) if isinstance(v, (int, float)) else str(v)
 
 
-def report(before, last, boot, reader=read_once, waits=(3, 3, 3)):
+def report(before, last, boot, reader=read_once, waits=(3, 3, 3), why=""):
     """(the "UPS:" line, the section) for a power-off report: before = the time rows must be from before (the boot,
     or infinity with the clock set back), last = the PC's last reading, boot = the boot. ("", "") with no UPS.
     Right after a boot the UPS may not be on USB yet: looked for again after each of waits (seconds)."""
@@ -1246,7 +1256,7 @@ def report(before, last, boot, reader=read_once, waits=(3, 3, 3)):
             break
         time.sleep(wait)
         info, after = reader()
-    line = verdict(rows, recs, last, after)
+    line = verdict(rows, recs, last, after, gap=boot - last if boot and last and boot >= last else None, why=why)
     name = " ".join(x for x in ((info or {}).get("maker"), (info or {}).get("model")) if x)
     out = ["UPS BEFORE THE GAP%s (its log's last %d rows, then its records from 10 minutes before):" % (
         " (%s)" % name if name else "", len(tail))]

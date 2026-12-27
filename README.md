@@ -104,7 +104,8 @@ checks every file against. More options are under [Install, in detail](#install-
   process and that process's command line (secrets hidden), so Diagnose can say which Python script it was, not just
   "python.exe". The GPU's figures come from Windows' own GPU counters (the ones Task
   Manager uses), so they work for any make of GPU. From 1.6.0 it also keeps what each program wrote in the minute
-  (files mostly), so a drive that fills up has a name beside it.
+  (files mostly), so a drive that fills up has a name beside it; from 1.6.1 with the script, where one process wrote
+  200 MB or more in the minute: "python.exe (build.py)".
 - **Disk space.** Every fixed drive's free space, once a minute, to chart over days. The Windows drive is a problem
   when it gets low or fills up fast (an update unpacking, a download, a runaway log), and, from 1.6.0, a second,
   louder one when it's almost full: programs fail when a drive runs out. "Filling up fast" says what filled it when
@@ -121,7 +122,10 @@ checks every file against. More options are under [Install, in detail](#install-
   and how many came back by themselves within two minutes. After a change (one you mark on the Power tab with **Mark
   a change**, or one HW Blackbox noticed) they count the days without one, and say how likely that long a gap is by
   luck, from how often they came before: "28 days without one would happen by luck about 1 time in 9: not long
-  enough to tell yet. By 23 Jan it would be 1 in 20."
+  enough to tell yet. By 23 Jan it would be 1 in 20." From 1.6.1 only the ones with no known cause (and blue
+  screens) count. Left out, and said so: the power button held down, a laptop's empty battery, a PC that went to
+  sleep and never woke (Diagnose has a check of its own for that, **Waking from sleep**), and any you mark **I did
+  this** on the Power tab.
 - **What it told you** (from 1.6.0): every problem HW Blackbox raises is a record when it starts and when it's over,
   so the Events tab shows what it said and when.
 - **A UPS** (from 1.3.0). A UPS whose USB cable is plugged into the PC (CyberPower, APC, Eaton and most others: those
@@ -151,11 +155,14 @@ checks every file against. More options are under [Install, in detail](#install-
 **Notifications:** each signed-in user gets Windows notifications for what's new: a power-off, an app's crash
 report, a hardware or drive error, a problem that lasts a minute, (from 1.2.0) a new version of HW Blackbox, and
 (from 1.3.0) the UPS switching to battery, the wall power coming back, and the UPS's battery running low. From 1.6.0
-a new version that still isn't installed is told again each week, and once a week there's a summary of the week,
+a new version that still isn't installed is told again each week (from 1.6.1 a UPS that isn't being read, each day),
+and once a week there's a summary of the week,
 when it had something in it (power-offs, crashes, a drive that ran low, a UPS that wasn't read). A
 problem whose numbers change as it goes on ("the sensors aren't logging, last sample 3 min ago", the drive filling up)
 is the same problem the whole time. Each kind can be turned off on the page's Settings tab. They're rationed (one of
-a kind every 10 minutes, the UPS's every minute; six an hour), and nothing from before the install is announced.
+a kind every 10 minutes, the UPS's every minute; six an hour), and nothing from before the install is announced. A
+Windows drive that's almost full doesn't wait for the ration, and a problem it held back is told as soon as it
+allows, if it's still there (from 1.6.1).
 
 **Home Assistant** is an optional add-on: a status every minute, so your automations can alert you, and a UPS's
 readings as sensors of their own (see [Home Assistant](#home-assistant)).
@@ -276,7 +283,7 @@ Open **HW Blackbox** from the Start menu, or go to `http://127.0.0.1:9070/`. The
 | **Diagnose** | checks over what's been recorded, each with what it found and what to do: power-offs, hardware errors, crashes, display driver resets, the drives, CPU and GPU heat, the rails, the firmware slowing the CPU down, programs stuck busy or growing, RAM, graphics memory, a laptop's battery (its wear, how fast it drains, how low it ran, what it lost asleep), disk space, a waiting update, uptime |
 | **Sensors** | every sensor: current, minimum, maximum and average, since the page opened or since the service started |
 | **Charts** | the 5-second log and the drives' free space over 1 hour to 7 days: the line is the average, the band the minimum and maximum. Click a point (or Enter on it) for what happened then: the Events tab half an hour either side, with the busiest programs of that minute |
-| **Power** | the 4-a-second rails over the last minutes, and every power-off caught, with their pattern, this PC's setup, and **Mark a change** (a BIOS setting, a part: what came after it is then told from what came before) |
+| **Power** | the 4-a-second rails over the last minutes, and every power-off caught, with their pattern, this PC's setup, and **Mark a change** (a BIOS setting, a part: what came after it is then told from what came before) and **I did this** beside a power-off that was your own doing |
 | **Events** | the records: apps closing and crashing, shutdowns and who asked, hardware and drive errors, sleep and waking, sessions, ports, Windows' records |
 | **Ports** | who listens where, and port problems |
 | **Incidents** | the power-off and crash reports; **Save as a zip** keeps one with the logs of its day and the status, to hand to someone helping (it holds the programs that ran and their command lines, secrets hidden: look before posting it anywhere public) |
@@ -286,7 +293,7 @@ Open **HW Blackbox** from the Start menu, or go to `http://127.0.0.1:9070/`. The
 The header shows the page's version. After an update, a page that was already open says so and offers a reload.
 
 The dashboard reads; the only things it changes are your own notification settings and your own marks on the Power
-tab, and anything that needs an admin (an update, Home Assistant, the PC's settings) is started in a window of its
+tab (a change, and "I did this"), and anything that needs an admin (an update, Home Assistant, the PC's settings) is started in a window of its
 own after Windows' admin prompt: nothing typed on the page goes into it. It listens on
 `127.0.0.1` alone and answers only requests addressed that way (and changes only from the page itself), so a web page
 can't reach it through DNS rebinding. From 1.1.3 it answers only programs in its own Windows session: with two users

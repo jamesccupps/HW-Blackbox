@@ -1134,7 +1134,7 @@ class LaptopTest(TempData):
         self.assertEqual(why_41({"BugcheckCode": "0", "LongPowerButtonPressDetected": "true"}),
                          "the power button was held down (a forced power-off)")
         self.assertEqual(why_41({"BugcheckCode": "0", "SleepInProgress": "4"}),
-                         "it went off going into or coming out of sleep")
+                         "it had gone to sleep and didn't come back from it")
         self.assertEqual(why_41({"BugcheckCode": "0", "PowerButtonTimestamp": "0", "SleepInProgress": "0"}), "")
         self.assertEqual(why_41({}), "")
 
@@ -2143,7 +2143,7 @@ class NewIn114Test(TempData):
         with open(programs.path_for(dt.date.today()), "a", encoding="utf-8") as f:
             f.write("%s,60.0,old.exe,1.0,250.0,,,1,42\n" % dt.datetime.now().astimezone().isoformat(timespec="seconds"))
         old_row = [r for r in programs.read_rows(programs.path_for(dt.date.today())) if r[2] == "old.exe"][0]
-        self.assertEqual(old_row[2:], ("old.exe", 1.0, 250.0, None, None, 1, 42, None, None, None))
+        self.assertEqual(old_row[2:], ("old.exe", 1.0, 250.0, None, None, 1, 42) + (None,) * 5)
 
     def test_a_command_line_for_the_log(self):
         # its arguments with secrets hidden, and its folder when they name no full path
@@ -3812,7 +3812,7 @@ class NewIn160Test(TempData):
                 {"kind": "ups", "event": "not answering", "laptop": True, "t": now - DAY}]
         x = diagnose.Inputs({"now": now, "status": {"ups": {"answering": True, "model": "Model 1500"}}, "records": recs})
         c = diagnose.check_ups(x)
-        self.assertEqual(c["level"], "ok")
+        self.assertEqual((c["level"], c["summary"]), ("info", "On wall power, but not read for 19 h of the last 7 days"))
         line = [s for s in c["seen"] if s.startswith("Not read for")][0]
         self.assertIn("Not read for 19 h in the last 7 days, 2 times (the longest: 16 h", line)
         self.assertIn("the UPS not read for 19 h", diagnose.week_lines(x))
@@ -3938,7 +3938,7 @@ class NewIn160Test(TempData):
         self.assertEqual(rows[programs.ALL][9], 3500.0)
         self.assertEqual(log.writers(180.0, 3), [("builder.exe", 3500.0)])
         on_disk = {r[2]: r for r in programs.read_rows(programs.path_for(dt.date.today()))}
-        self.assertEqual((len(on_disk["builder.exe"]), on_disk["builder.exe"][11]), (12, 3500.0))
+        self.assertEqual((len(on_disk["builder.exe"]), on_disk["builder.exe"][11]), (14, 3500.0))
         # the real snapshot carries it, and the memory's facts are there
         me = winapi.process_snapshot()[os.getpid()]
         self.assertGreaterEqual(me.written, 0)
@@ -4224,6 +4224,403 @@ class NewIn160Test(TempData):
         # the Power tab's mark, Processes' "Written", Settings' window
         for piece in ('markChange("/api/milestones/add"', '"/api/milestones/remove"', 'post("/api/settings/change")',
                       '<button data-m="write">Written</button>', "overview.power_pattern", 'data-unmark="'):
+            self.assertIn(piece, page)
+
+
+class NewIn161Test(TempData):
+    """1.6.1, from the 2026-12-27 review of 1.6.0's own logs: a PC that went to sleep and never woke isn't a power-off;
+    "I did this"; warnings the ration swallowed; more processes aren't a leak; who wrote it, by script; ports that
+    pushed everything else off the Events tab."""
+
+    # Windows' record of 2026-12-26 (the button's time made up), and of an ordinary power-off
+    SLEPT = {"BugcheckCode": "0", "SleepInProgress": "4", "LongPowerButtonPressDetected": "false"}
+
+    def setUp(self):
+        super().setUp()
+        from hwblackbox.dashboard import server
+        server._cache.clear()
+        server.WHY_41.clear()
+
+    @staticmethod
+    def filetime(t):
+        return str(int((t + 11644473600) * 1e7))
+
+    # how it went off --------------------------------------------------------------------------------------------------
+
+    def test_a_short_press_that_put_it_to_sleep_isnt_a_forced_power_off(self):
+        from hwblackbox.poweroff import why_41
+        t = dt.datetime(2026, 12, 26, 14, 31, 3).timestamp()
+        self.assertEqual(why_41(dict(self.SLEPT, PowerButtonTimestamp=self.filetime(t))),
+                         "it had gone to sleep (the power button was pressed at 14:31:03) and didn't come back from it")
+        self.assertEqual(why_41(dict(self.SLEPT, PowerButtonTimestamp="0")),
+                         "it had gone to sleep and didn't come back from it")
+        # held down: when Windows says so, asleep or not; a press without a word on how long; Windows without the field
+        self.assertEqual(why_41(dict(self.SLEPT, LongPowerButtonPressDetected="true")),
+                         "the power button was held down (a forced power-off)")
+        self.assertEqual(why_41({"PowerButtonTimestamp": self.filetime(t), "LongPowerButtonPressDetected": "false"}),
+                         "the power button was pressed at 14:31:03, just before: held down, most likely (a forced "
+                         "power-off)")
+        self.assertEqual(why_41({"PowerButtonTimestamp": self.filetime(t)}),
+                         "the power button was held down (a forced power-off)")
+
+    def slept_report(self, data41):
+        """The report of a PC that went to sleep at 14:31:05 and started again 35 minutes later."""
+        from unittest import mock
+        from hwblackbox import events, poweroff, ups
+        from hwblackbox.util import iso_at
+        boot = dt.datetime.now().replace(microsecond=0)
+        b = boot.timestamp()
+        down = b - 2100
+        day = lambda t: time.strftime("%Y%m%d", time.localtime(t))                                # noqa: E731
+        with open(os.path.join(paths.P.logs, "flight_%s.csv" % day(down)), "w", encoding="utf-8") as f:
+            f.write("timestamp,a\n" + "".join("%s,1\n" % iso_at(down - s) for s in (15, 10, 5, 0)))
+        with open(os.path.join(paths.P.logs, "events_%s.jsonl" % day(down)), "w", encoding="utf-8") as f:
+            for t, rec in ((down - 7, {"kind": "power", "event": "going to sleep"}), (down - 6, {"kind": "mem"}),
+                           (down - 6, {"kind": "port", "event": "closed"})):
+                f.write(json.dumps(dict({"ts": iso_at(t, ms=True)}, **rec)) + "\n")
+        now41 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(b + 2))
+        said = []
+
+        def ups_report(before, last, boot_, **kw):
+            said.append(kw.get("why"))
+            return "", ""
+        with mock.patch.object(events, "newest_event", lambda log, q: (now41, data41)), \
+                mock.patch.object(ups, "report", ups_report), \
+                mock.patch.object(poweroff, "_wevtutil", lambda q, n: "Event[0]\n"):
+            name = poweroff.check(boot=boot, now=boot + dt.timedelta(seconds=20)).rpartition("->")[2].strip()
+        with open(os.path.join(paths.P.incidents, name), encoding="utf-8") as f:
+            return name, f.read(), said
+
+    def test_the_report_knows_it_was_asleep(self):
+        from hwblackbox.dashboard import server
+        from hwblackbox.util import read_json
+        # Windows' 41 record says nothing: the service's own record of the sleep does (it came before a memory line)
+        name, text, said = self.slept_report({"BugcheckCode": "0"})
+        self.assertRegex(text, r"Last record:  \S+ \S+ power \(it was going to sleep\)")
+        self.assertIn("Why:          it had gone to sleep and didn't come back from it  (Windows' own notice as it went)",
+                      text)
+        self.assertEqual(said, ["it had gone to sleep and didn't come back from it"])
+        self.assertIn("gone to sleep", read_json(paths.P.last_incident)["why"])
+        p = server.power_offs()[0]
+        self.assertEqual((p["report"], p["cause"], p["counts"], p["mine"]), (name, "sleep", False, False))
+
+    def test_an_old_reports_held_down_is_asked_again(self):
+        from unittest import mock
+        from hwblackbox import poweroff
+        from hwblackbox.dashboard import server
+        from hwblackbox.ups import LOST_INSIDE
+        name = "incident_20261226_150603.txt"
+        with open(os.path.join(paths.P.incidents, name), "w", encoding="utf-8") as f:
+            f.write("HW Blackbox: power-off report\n\nBooted at:    2026-12-26 15:06:03-05:00, after a shutdown\n"
+                    "Went down:    2026-12-26 14:31:12.741-05:00  (the last)\nWhy:          the power button was held down "
+                    "(a forced power-off)  (Windows' Kernel-Power 41 record)\n"
+                    "UPS:          on wall power: its battery read 100 %, fully charged" + LOST_INSIDE + "\n")
+        slept = "it had gone to sleep and didn't come back from it"
+        with mock.patch.object(poweroff, "why_near", return_value=slept) as near:
+            p = server.power_offs()[0]
+            server.power_offs()
+        self.assertEqual((p["why"], p["cause"], near.call_count), (slept, "sleep", 1))
+        self.assertTrue(p["ups"].endswith("fully charged: it didn't run on battery"), p["ups"])   # (nothing blamed)
+        server.WHY_41.clear()
+        with mock.patch.object(poweroff, "why_near", return_value=""):            # (Windows no longer has the record)
+            self.assertEqual(server.power_offs()[0]["cause"], "button")
+        # an older report, named by a record written minutes after the boot: Windows' own is looked for further back
+        os.remove(os.path.join(paths.P.incidents, name))
+        with open(os.path.join(paths.P.incidents, "incident_20260821_182019.txt"), "w", encoding="utf-8") as f:
+            f.write("an old report\n")
+        with mock.patch.object(poweroff, "why_near", return_value=slept) as near:
+            server.power_offs()
+        self.assertEqual(near.call_args.kwargs, {"early": 15})
+
+    def test_what_the_ups_says_when_the_cause_is_known_or_it_was_long(self):
+        from hwblackbox import ups
+        rows = [{"t": 1000.0, "timestamp": "2026-12-26T14:31:05.212-05:00", "on_battery": "0", "input_v": "119.0",
+                 "output_v": "119.0", "load_pct": "20"}]
+        full = {"charge_pct": 100, "flags": {"fully charged": True}}
+        self.assertTrue(ups.verdict(rows, [], 1004.0, full, gap=15).endswith(ups.LOST_INSIDE))
+        self.assertTrue(ups.verdict(rows, [], 1004.0, full, gap=15, why="Windows crashed: x").endswith(ups.LOST_INSIDE))
+        self.assertTrue(ups.verdict(rows, [], 1004.0, full, gap=15, why="it had gone to sleep").endswith(
+            "fully charged: it didn't run on battery"))
+        self.assertTrue(ups.verdict(rows, [], 1004.0, full, gap=2090).endswith(
+            "fully charged, but with the PC off for 34 min 50 s it had time to charge again"))
+
+    # the pattern, "I did this", and Diagnose ----------------------------------------------------------------------------
+
+    def offs(self, now):
+        from hwblackbox.util import iso_at
+        slept = "it had gone to sleep (the power button was pressed at 14:31:03) and didn't come back from it"
+        made = [(60, 11, None, False), (47, 12, None, False), (33, 9, None, False), (20, 19, None, False),
+                (18, 3600, None, True), (12, 40, "the power button was held down (a forced power-off)", False),
+                (1, 2090, slept, False)]
+        return [{"went_down": iso_at(now - d * DAY), "gap_s": g, "why": why, "mine": mine} for d, g, why, mine in made]
+
+    def test_what_counts(self):
+        from hwblackbox import diagnose
+        now = 1766000000.0
+        offs = self.offs(now)
+        self.assertEqual([diagnose.cause_of(p) for p in offs], ["none"] * 5 + ["button", "sleep"])
+        st = diagnose.power_stats(offs, [], now)
+        self.assertEqual((st["n"], st["back_fast"], round(st["since_last_s"] / DAY)), (4, 4, 20))
+        self.assertEqual(st["left_out"], {"mine": 1, "button": 1, "sleep": 1})
+        self.assertEqual(diagnose.power_lines(st, now)[-1],
+                         "Not counted: 1 that had gone to sleep and didn't come back, 1 with the power button held down, "
+                         "1 you marked as your own doing")
+        x = diagnose.Inputs({"now": now, "power_offs": offs, "status": {"sensors": {}}, "setup": {"now": {
+            "memory": {"speed": 3600, "type": "DDR4", "over_standard": True}}}})
+        c = diagnose.check_power_offs(x)
+        self.assertEqual((c["level"], c["summary"]), ("warn", "2 in the last 30 days"))      # (none this week)
+        self.assertTrue(any("Held down on the power button" in a for a in c["advice"]))
+        w = diagnose.check_wake(x)
+        self.assertEqual(w["level"], "warn")
+        self.assertTrue(w["summary"].startswith("It went to sleep and didn't come back "))
+        self.assertIn("back on after 35 min", w["seen"][0])
+        self.assertTrue(any("puts this PC to sleep" in a for a in w["advice"]))
+        self.assertTrue(any("on a profile now (3600 MHz)" in a for a in w["advice"]))
+        self.assertEqual(diagnose.week_lines(x), ["it didn't wake from sleep once"])
+        self.assertIn("wake", [k["id"] for k in diagnose.run({"now": now, "power_offs": offs})["checks"]])
+        # marked as the user's own: gone from both; and long ago: nothing to say
+        offs[-1]["mine"] = True
+        self.assertIsNone(diagnose.check_wake(diagnose.Inputs({"now": now, "power_offs": offs})))
+        offs[-1]["mine"] = False
+        self.assertIsNone(diagnose.check_wake(diagnose.Inputs({"now": now + 40 * DAY, "power_offs": offs})))
+
+    def test_i_did_this(self):
+        from unittest import mock
+        from hwblackbox.dashboard import server
+        name = "incident_20261214_075645.txt"
+        report = os.path.join(paths.P.incidents, name)
+        with open(report, "w", encoding="utf-8") as f:
+            f.write("Booted at:    2026-12-14 07:56:45-05:00, after\nWent down:    2026-12-14 07:56:26.301-05:00  (x)\n")
+        with open(report, "rb") as f:
+            before = f.read()
+        mine = os.path.join(paths.P.sessions, "S-1-5-21-1-2-3-1001")
+        os.makedirs(mine)
+        with mock.patch.object(server, "my_folder", return_value=mine), \
+                mock.patch.object(server.poweroff, "why_near", return_value=""):
+            for bad in ({"report": "../config.json", "on": True}, {"report": "incident_20200101_000000.txt", "on": True},
+                        {"report": name, "on": "yes"}, {"report": name + "\n", "on": True}, {}):
+                self.assertIn("error", server.post_power_off_mine(bad), bad)
+            self.assertTrue(server.power_offs()[0]["counts"])
+            self.assertEqual(server.post_power_off_mine({"report": name, "on": True}), {"ok": True})
+            p = server.power_offs()[0]
+            self.assertEqual((p["mine"], p["counts"]), (True, False))
+            self.assertEqual(server.post_power_off_mine({"report": name, "on": False}), {"ok": True})
+            self.assertTrue(server.power_offs()[0]["counts"])
+        with mock.patch.object(server, "my_folder", return_value=None):
+            self.assertIn("error", server.post_power_off_mine({"report": name, "on": True}))
+        with open(report, "rb") as f:
+            self.assertEqual(f.read(), before)                               # (the report itself isn't touched)
+        self.assertIn("/api/poweroffs/mine", server.POSTS)
+
+    # the notifications ------------------------------------------------------------------------------------------------
+
+    def notifier(self, now, sent):
+        from hwblackbox import notify
+        folder = os.path.join(paths.P.sessions, "n%d" % len(os.listdir(paths.P.sessions)))
+        os.makedirs(folder)
+        n = notify.Notifier(folder, 9070, send=lambda t, b, link: sent.append((t, b)), clock=lambda: now[0])
+        n.check({"problems": []})
+        return n
+
+    def test_almost_full_isnt_swallowed_by_the_ration(self):
+        # 2026-12-23, as it was: the second warning came a minute after the first, and was never told
+        now, sent = [1766000000.0], []
+        n = self.notifier(now, sent)
+        fast = "C: is filling up fast: 12.0 GB gone in 59 min; at that rate it's under 10 GB free in about 2 min"
+        full = "C: is almost full: 0.2 GB free. Programs fail when it runs out"
+        for text, looks in ((fast, 4), (full, 4)):
+            for _ in range(looks):
+                n.check({"problems": [text]})
+                now[0] += 30
+        self.assertEqual([b for _t, b in sent], [fast, full])
+
+    def test_what_the_ration_held_back_is_told_later(self):
+        now, sent = [1766000000.0], []
+        n = self.notifier(now, sent)
+        both = {"problems": ["The port check failed: x", "The sensors aren't logging (last sample 3 min ago)"]}
+        for _ in range(4):
+            n.check(both)
+            now[0] += 30
+        self.assertEqual(len(sent), 1)                                        # (one of a kind every 10 minutes)
+        now[0] += 600
+        n.check(both)
+        self.assertEqual([b for _t, b in sent], both["problems"])
+        now[0] += 700
+        self.assertEqual(n.check(both), [])                                   # (each told once)
+        # the UPS: back on wall power within the minute is still told; and only its newest news
+        ups = lambda i, title: {"problems": [], "ups": {"notice": {"n": i, "at": "x", "title": title, "body": ""}}}  # noqa: E731
+        self.assertEqual(n.check(ups(1, "The UPS is on battery")), ["The UPS is on battery"])
+        now[0] += 20
+        self.assertEqual(n.check(ups(2, "The wall power is back")), [])
+        now[0] += 45
+        self.assertEqual(n.check(ups(2, "The wall power is back")), ["The wall power is back"])
+        now[0] += 700
+        self.assertEqual(n.check(ups(2, "The wall power is back")), [])
+
+    def test_an_unread_ups_is_told_again_each_day(self):
+        from hwblackbox import notify
+        now, sent = [1766000000.0], []
+        n = self.notifier(now, sent)
+        st = {"problems": ["The UPS isn't being read: its USB cable is unplugged, or it's turned off (since 22 Dec 18:32). "
+                           "A power-off now would have no UPS reading", "The port check failed: x"]}
+        for _ in range(int(3 * 86400 / 600)):
+            n.check(st)
+            now[0] += 600
+        titles = [t for t, b in sent if "UPS" in b]
+        self.assertEqual(titles, ["HW Blackbox: a problem"] + ["HW Blackbox: still a problem"] * 2)
+        self.assertEqual(len([1 for t, b in sent if "port check" in b]), 1)         # (the others: once)
+        # a restart of the agent keeps count of the day
+        n2 = notify.Notifier(n.folder, 9070, send=lambda t, b, link: sent.append((t, b)), clock=lambda: now[0])
+        k = len(sent)
+        for _ in range(4):
+            n2.check(st)
+            now[0] += 60
+        self.assertEqual(len(sent), k)
+
+    def test_a_length_of_time_is_one_measurement(self):
+        from hwblackbox.notify import problem_key as key
+        t = "C: is filling up fast: %s GB gone in %s; at that rate it's under 10 GB free in about %s. python.exe wrote the most"
+        self.assertEqual(key(t % ("10.2", "57 min", "56 min")), key(t % ("10.4", "1 h 00 min", "1 h 05 min")))
+        self.assertEqual(key("(last sample 45 s ago)"), key("(last sample 3 min ago)"))
+        self.assertEqual(key("waiting 1 day"), key("waiting 2 days"))
+        self.assertEqual(key(key(t % ("1", "57 min", "5 min"))), key(t % ("1", "57 min", "5 min")))    # (kept keys)
+        self.assertEqual(key("gone in # h # min"), key("gone in 57 min"))                            # (1.6.0's)
+        for a, b in (("Port 8080 is held", "Port 8081 is held"), ("disk 1 failed", "disk 2 failed")):
+            self.assertNotEqual(key(a), key(b))
+        self.assertEqual(key("5 small things in 10 sensors"), "5 small things in 10 sensors")         # (not units)
+
+    def test_it_didnt_wake_says_so(self):
+        now, sent = [1766000000.0], []
+        n = self.notifier(now, sent)
+        n.check({"problems": [], "last_dirty_shutdown": {"incident": "incident_20261226_150603.txt",
+                                                         "why": "it had gone to sleep and didn't come back from it"}})
+        self.assertEqual(sent[0][0], "The PC didn't come back from sleep")
+
+    # programs ---------------------------------------------------------------------------------------------------------
+
+    def growth(self, rows):
+        from hwblackbox import diagnose
+        now = 1766000000.0
+        t0 = now - 20 * 3600
+        made = []
+        for i in range(0, 1200, 5):
+            mem, n, big = rows(i / 1200.0)
+            made.append((t0 + i * 60, 60.0, "app.exe", 1.0, mem, 0.0, 0.0, n, 7, big, "x" if big else None, 0.0, None, None))
+        x = diagnose.Inputs({"now": now, "programs": made})
+        return [c["id"] for c in diagnose.check_memory(x) if c["level"] != "ok"]
+
+    def test_more_of_them_open_isnt_a_leak(self):
+        self.assertEqual(self.growth(lambda f: (1600 + 2600 * f, round(8 + 13 * f), None)), [])     # (as on 12-27)
+        self.assertEqual(self.growth(lambda f: (1600 + 2600 * f, 8, None)), ["memory:app.exe"])     # (the same 8)
+        self.assertEqual(self.growth(lambda f: (900 + 9000 * f, round(8 + 4 * f), None)), ["memory:app.exe"])
+        # more of them, and one alone holds a GB or more: it may be that one
+        self.assertEqual(self.growth(lambda f: (900 + 1900 * f, round(4 + 20 * f), 77 if f > .5 else None)),
+                         ["memory:app.exe"])
+
+    def test_a_local_ai_model_fills_the_card_on_purpose(self):
+        from hwblackbox import diagnose
+        now = 1766000000.0
+        ts = [now - 7200 + 5 * i for i in range(1440)]
+
+        def check(prog):
+            row = lambda name, vram: (ts[0], 60.0, name, 1.0, 500.0, vram, 5.0, 1, 7, None, None, 0.0, None, None)  # noqa: E731
+            return diagnose.check_vram(diagnose.Inputs({
+                "now": now, "flight_t": ts, "flight": {"gpu_vram_mb": [11800.0] * len(ts)},
+                "sensors": [{"id": "Nvml/gpu_vram_total_mb", "value": 12288.0}],
+                "programs": [row(prog, 9900.0), row("dwm.exe", 800.0)]}))
+        c = check("llama-server.exe")
+        self.assertEqual(c["level"], "info")
+        self.assertTrue(c["summary"].endswith(": mostly a local AI model"))
+        self.assertEqual(check("Game.exe")["level"], "warn")
+
+    def test_the_script_that_wrote_it(self):
+        from unittest import mock
+        from hwblackbox import programs
+        from hwblackbox.programs import named, script_of
+        from hwblackbox.winapi import Proc
+        for cmd, want in ((r"C:\work\build.py --all", "build.py"), (r'"C:\my work\run it.js" x', "it.js"),
+                          ("-m pytest tests", "-m pytest"), (r"-I app.py (in C:\work)", "app.py"),
+                          ("--config=a.json", None), ("", None), (None, None)):
+            self.assertEqual(script_of(cmd), want, cmd)
+        self.assertEqual((named("python.exe", r"C:\w\build.py"), named("a.exe", None)), ("python.exe (build.py)", "a.exe"))
+        t0 = time.time()
+        old = t0 - 3600
+        snap = lambda a, b: {10: Proc("python.exe", 1, 1, old, 0, 50 * MB, a * MB),              # noqa: E731
+                             11: Proc("python.exe", 1, 1, old, 0, 50 * MB, b * MB),
+                             20: Proc("quiet.exe", 1, 1, old, 0, 300 * MB, 5 * MB)}
+        log = programs.ProgramLog(183)
+        with mock.patch.object(programs, "interrupt_seconds", return_value=0.0), \
+                mock.patch.object(programs, "command_of", side_effect=lambda pid: r"C:\w\job%d.py" % pid) as cmd_of:
+            log.look(snap(0, 0), now=0, wall=t0)
+            log.look(snap(150, 3000), now=30, wall=t0 + 30)
+            self.assertEqual(log.writers(180.0, 1), [("python.exe (job11.py)", 3150.0)])         # (the minute under way)
+            log.look(snap(190, 6000), now=60, wall=t0 + 60)
+            rows = {r[0]: r for r in log.minute()}
+        self.assertEqual([c.args[0] for c in cmd_of.call_args_list], [11])            # (once, and only the big writer)
+        self.assertEqual(rows["python.exe"][9:], (6190.0, 11, r"C:\w\job11.py"))
+        self.assertEqual(rows["quiet.exe"][10:], (None, None))
+        self.assertEqual(log.writers(180.0, 1), [("python.exe (job11.py)", 6190.0)])
+        path = programs.path_for(dt.date.today())
+        with open(path, "a", encoding="utf-8") as f:                                  # (a row of 1.6.0's)
+            f.write("%s,60.0,old.exe,1.0,250.0,,,1,42,,,77.5\n" % dt.datetime.now().isoformat(timespec="seconds"))
+        disk = {r[2]: r for r in programs.read_rows(path)}
+        self.assertEqual(disk["python.exe"][11:], (6190.0, 11, r"C:\w\job11.py"))
+        self.assertEqual(disk["old.exe"][11:], (77.5, None, None))
+
+    def test_the_watched_apps_memory_is_written_when_it_changes(self):
+        import types
+        from unittest import mock
+        from hwblackbox import watcher
+        jr = Recorder()
+        w = watcher.Watcher(jr, {"watch": []}, None, None)
+        app = types.SimpleNamespace(exe="a.exe", pid=5, main=True, mem=500 * MB)
+        w.tracked = {5: app}
+        t = [1000.0]
+        said = lambda: [r["private_mb"].get("a.exe/5") for r in jr.recs if r["kind"] == "mem"]            # noqa: E731
+        with mock.patch.object(watcher.time, "monotonic", side_effect=lambda: t[0]), \
+                mock.patch.object(watcher.psutil, "Process", side_effect=OSError):
+            for mb in (500, 510, 520, 545, 560, 565):                          # (a tenth, and 32 MB, from the last said)
+                app.mem = mb * MB
+                w.sample_memory()
+                t[0] += 60
+            self.assertEqual(said(), [500, 560])
+            t[0] += watcher.MEM_EVERY
+            w.sample_memory()
+            self.assertEqual(said(), [500, 560, 565])
+            w.tracked = {5: app, 6: types.SimpleNamespace(exe="b.exe", pid=6, main=True, mem=9 * MB)}
+            w.sample_memory()
+            self.assertEqual(len(said()), 4)                                       # (another app: at once)
+
+    # the Events tab and the page ----------------------------------------------------------------------------------------
+
+    def test_ports_dont_push_the_rest_out(self):
+        from hwblackbox.dashboard import server
+        from hwblackbox.util import iso_at
+        now = time.time()
+        recs = [{"ts": iso_at(now - 50000 + i * 60), "kind": "port", "event": "closed", "addr": "127.0.0.1:%d" % (50000 + i),
+                 "exe": "ai.exe", "pid": i} for i in range(300)]
+        recs.insert(0, {"ts": iso_at(now - 60000), "kind": "setup", "event": "changed", "text": "The BIOS changed"})
+        recs.insert(5, dict(recs[5], event="problem", problem="8080 is held by two"))
+        for r in recs:
+            day = r["ts"][:10].replace("-", "")
+            with open(os.path.join(paths.P.logs, "events_%s.jsonl" % day), "a", encoding="utf-8") as f:
+                f.write(json.dumps(r) + "\n")
+        got = server.api_events({"hours": "24", "limit": "50"})
+        texts = [e["text"] for e in got["events"]]
+        self.assertEqual((len(texts), got["total"], got["ports_left_out"]), (50, 302, 252))
+        self.assertEqual(texts[0], "The BIOS changed")
+        self.assertTrue(any(t.startswith("Port problem: ") for t in texts))
+        ports = server.api_events({"hours": "24", "limit": "50", "group": "ports"})
+        self.assertEqual((len(ports["events"]), ports["total"]), (50, 301))
+        self.assertEqual({e["group"] for e in ports["events"]}, {"ports"})
+
+    def test_the_page(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "hwblackbox", "dashboard", "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        for piece in ('post("/api/poweroffs/mine", {report: own.dataset.mine, on: !!own.dataset.on})', ">${p.mine ?",
+                      'eGroup === "ports" ? "&group=ports" : ""', "eData.ports_left_out", "${esc(p.script)}",
+                      "allPo.filter(p => p.counts !== false)"):
             self.assertIn(piece, page)
 
 

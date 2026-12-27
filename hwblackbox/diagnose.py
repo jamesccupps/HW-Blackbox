@@ -137,6 +137,28 @@ def disk_spells(ts, vals, limit, gap=900):
     return out
 
 
+def cause_of(p):
+    """How a power-off (a dict of the server's power_offs) went, in a word: "crash" (a blue screen), "sleep" (it had
+    gone to sleep and never woke), "button" (the power button held down), "flat" (a laptop's battery), "none" (no
+    reason recorded: the ones to chase)."""
+    why = p.get("why") or ""
+    if why.startswith("Windows crashed"):
+        return "crash"
+    if "sleep" in why:
+        return "sleep"
+    if "power button" in why:
+        return "button"
+    return "flat" if FLAT.match(p.get("battery") or "") else "none"
+
+
+COUNTED = ("none", "crash")     # what the pattern counts: the rest have a cause of their own
+
+
+def counts(p):
+    """Is this power-off one of the pattern's: no cause known (or a blue screen), and not the user's own doing."""
+    return not p.get("mine") and cause_of(p) in COUNTED
+
+
 LUCK_GAPS = 10          # the power-offs' usual spacing: from this many of the latest gaps before a change
 
 
@@ -147,12 +169,17 @@ def power_stats(power_offs, milestones, now):
     change: {"at", "text", "auto", "after": power-offs since it, "first_after_s", "mean_gap_s": their usual spacing
     before it (the last LUCK_GAPS gaps), and with none since: "clean_s", "luck": the chance of going this long without
     one if nothing had changed (power-offs that come at random, at that spacing: e ** -(clean / spacing)), and
-    "sure_at" / "very_sure_at": when that chance falls to 1 in 20 and 1 in 100}. None without a power-off."""
-    offs = []
+    "sure_at" / "very_sure_at": when that chance falls to 1 in 20 and 1 in 100}. None without a power-off.
+    From 1.6.1 only those with no cause known (and blue screens) count: one the user did, one with the button held, a
+    flat battery and a sleep the PC never woke from say nothing about the others, and "left_out" has how many of each
+    ({"mine", "button", "flat", "sleep"})."""
+    offs, left = [], collections.Counter()
     for p in power_offs:
         t = parse_iso(p.get("went_down") or "") or parse_iso(p.get("boot") or "")
-        if t:
+        if t and counts(p):
             offs.append((t, p.get("gap_s")))
+        elif t:
+            left["mine" if p.get("mine") else cause_of(p)] += 1
     if not offs:
         return None
     offs.sort()
@@ -160,7 +187,7 @@ def power_stats(power_offs, milestones, now):
     gaps = sorted(b - a for a, b in zip(times, times[1:]))
     out = {"n": len(times), "first": times[0], "last": times[-1], "since_last_s": now - times[-1],
            "gaps_s": [gaps[0], statistics.median(gaps), gaps[-1]] if gaps else None,
-           "back_fast": sum(1 for _t, g in offs if g is not None and g <= 120), "change": None}
+           "back_fast": sum(1 for _t, g in offs if g is not None and g <= 120), "change": None, "left_out": dict(left)}
     marks = []
     for m in milestones or []:
         t = parse_iso(str(m.get("at") or "")) if isinstance(m, dict) else None
@@ -222,7 +249,14 @@ def power_lines(st, now):
         elif ch.get("clean_s") is not None:
             lines.append("Since the last change, %s: %s without one (too few before it to say how long is long enough)"
                          % (what, days(ch["clean_s"])))
+    left = st.get("left_out") or {}
+    if left:
+        lines.append("Not counted: " + ", ".join("%d %s" % (left[k], words) for k, words in LEFT_WORDS if left.get(k)))
     return lines
+
+
+LEFT_WORDS = (("sleep", "that had gone to sleep and didn't come back"), ("button", "with the power button held down"),
+              ("flat", "with an empty battery"), ("mine", "you marked as your own doing"))
 
 
 def finding(cid, title, level, summary, window, seen=(), advice=(), link=None):
@@ -397,6 +431,8 @@ def check_power_offs(x):
         t = parse_iso(p.get("went_down") or "") or parse_iso(p.get("boot") or "")
         if t:
             rows.append((t, p))
+    # (1.6.1: a sleep it never woke from is a check of its own, check_wake, and one the user did isn't a problem)
+    rows = [r for r in rows if not r[1].get("mine") and cause_of(r[1]) != "sleep"]
     month = [r for r in rows if x.now - r[0] <= 30 * DAY]
     week = [r for r in month if x.now - r[0] <= 7 * DAY]
     stats = power_stats(x.power_offs, x.milestones, x.now)
@@ -408,11 +444,10 @@ def check_power_offs(x):
     seen, whys, upses = [], set(), set()
     for t, p in sorted(month, key=lambda r: r[0]):
         r = p.get("last_rails") or {}
-        why = p.get("why") or ""
-        whys.add("crash" if why.startswith("Windows crashed") else "button" if "power button" in why else
-                 "sleep" if "sleep" in why else "flat" if FLAT.match(p.get("battery") or "") else "none")
+        why, cause = p.get("why") or "", cause_of(p)
+        whys.add(cause)
         said, ups = ups_said(p.get("ups"))
-        if said:
+        if said and cause == "none":                     # (the UPS says where to look only when nothing else does)
             upses.add(said)
         bits = [why or None,
                 "off for %s" % short(p["gap_s"]) if p.get("gap_s") else None,
@@ -431,9 +466,6 @@ def check_power_offs(x):
         advice += ["Held down on the power button: if the PC had frozen first, the freeze is what to chase (the "
                    "report's last readings, and the Events tab just before it). If it was only a quick way off, there's "
                    "nothing wrong."]
-    if "sleep" in whys:
-        advice += ["Going to sleep or waking up: update the graphics, chipset and Wi-Fi drivers and the BIOS; if it "
-                   "keeps happening, turn off fast startup and hibernation to see if it stops."]
     if "flat" in whys:
         advice += ["The battery ran out: Windows should hibernate before that. If it doesn't, the battery's gauge is "
                    "off (it's worn): see its wear in powercfg /batteryreport, and set the critical battery action to "
@@ -456,8 +488,8 @@ def check_power_offs(x):
                        "inside, then try another power supply; undo any overclock (XMP / EXPO) and BIOS changes too."]
             advice += setup_advice(x)
         if "unknown" in upses:
-            advice += ["The UPS was on wall power at its last reading, but its battery wasn't read after the boot, so "
-                       "a switch too short to report can't be ruled out."]
+            advice += ["The UPS was on wall power at its last reading, but its battery wasn't read after the boot (or "
+                       "only once it had had time to charge again), so a switch too short to report can't be ruled out."]
     elif "none" in whys:
         advice += ["Windows recorded no reason: the power was cut, or the PC froze too hard to record anything. Check "
                    "the power cables at both ends, and anything between the wall and the PC (a power strip, a UPS and "
@@ -481,6 +513,30 @@ def check_power_offs(x):
     return finding("power", "Power-offs", "bad" if len(week) >= 2 else "warn",
                    "%d in the last 30 days%s" % (len(month), " (%d this week)" % len(week) if week else ""),
                    "the last 30 days", seen + pattern, advice, "#power")
+
+
+def check_wake(x):
+    """1.6.1: the times the PC went to sleep and never woke (it started from scratch), in the last 30 days. None
+    without one."""
+    rows = sorted((t, p) for t, p in ((parse_iso(p.get("went_down") or "") or parse_iso(p.get("boot") or ""), p)
+                                      for p in x.power_offs if not p.get("mine") and cause_of(p) == "sleep") if t)
+    if not rows or x.now - rows[-1][0] > 30 * DAY:
+        return None
+    seen = ["%s: %s%s" % (when(t, x.now), p.get("why"), ", back on after %s" % short(p["gap_s"]) if p.get("gap_s") else "")
+            for t, p in rows[-5:]]
+    advice = ["If you cut its power while it slept (its switch, a power strip, the UPS), there's nothing wrong: click "
+              "\"I did this\" beside it on the Power tab, and it's left out.",
+              "If it wouldn't wake: update the BIOS and the chipset and graphics drivers. Waking up sets the memory up "
+              "again, so a memory profile (XMP, DOCP, EXPO) can make it fail: turn it off to see."]
+    m = ((x.setup or {}).get("now") or {}).get("memory") or {}
+    if m.get("over_standard"):
+        advice.append("This PC's memory is on a profile now (%d MHz)." % m["speed"])
+    if any("power button was pressed" in (p.get("why") or "") for _t, p in rows):
+        advice.append("The power button puts this PC to sleep. To have it shut down instead: Control Panel → Power "
+                      "Options → Choose what the power buttons do.")
+    n = len(rows)
+    return finding("wake", "Waking from sleep", "warn", "It went to sleep and didn't come back %s%s" % (
+        when(rows[-1][0], x.now), " (%d times in all)" % n if n > 1 else ""), "the last 30 days", seen, advice, "#power")
 
 
 def setup_advice(x):
@@ -602,6 +658,9 @@ def check_ups(x):
     level, summary = "ok", "On wall power; no switch to battery in the last 7 days"
     if not u:                                     # (records from earlier in the week, but not in this run)
         summary = "Not connected now; no switch to battery in the last 7 days"
+    elif gaps and sum(b - a for a, b in gaps) >= 3600:              # (1.6.1: 26 hours unread read "ok")
+        level = "info"
+        summary = "On wall power, but not read for %s of the last 7 days" % span(sum(b - a for a, b in gaps))
     if switches:
         longest = max((b.get("on_battery_s") or 0) if b else 0 for _r, b in switches)
         level, summary = "info", "Switched to battery %d time%s in the last 7 days%s" % (
@@ -1121,6 +1180,16 @@ def check_memory(x):
         top = max(v for _t, v in s)
         if not (now - start >= GROWN_MB and now >= 2 * start and now >= 0.9 * top):
             continue
+        # (1.6.1) More of them open isn't a leak: on 2026-12-27 "claude.exe keeps growing" was 8 processes turned into
+        # 21, each the size it had been. So it's judged at the number it began with, unless one process alone is big
+        # (BIG_MB: the log names it then).
+        by = x.by_program.get(prog) or []
+        n0 = statistics.median([r[7] for r in by if r[0] <= s[0][0] + 3600] or [0])
+        n1 = by[-1][7] if by else 0
+        if n0 and n1 > n0 and not (len(by[-1]) > 9 and by[-1][9]):
+            same = now * n0 / n1
+            if same - start < GROWN_MB or same < 2 * start:
+                continue
         jumps = [(s[i][0], s[i][1] - s[i - 1][1]) for i in range(1, len(s)) if s[i][1] - s[i - 1][1] >= 300]
         seen = ["From %s to %s since %s" % (mb(start), mb(now), when(s[0][0], x.now))]
         if jumps:
@@ -1181,6 +1250,11 @@ def check_ram(x):
                     "If it's just normal use, more RAM is the fix."], "#charts:24:ram_pct")
 
 
+# programs that load an AI model into the graphics card: they fill it by design (as many of its layers as fit)
+MODEL_SERVERS = {"llama-server.exe", "ollama.exe", "ollama_llama_server.exe", "jan-llama-worker.exe", "lm studio.exe",
+                 "koboldcpp.exe", "lmstudio.exe", "llamafile.exe"}
+
+
 def check_vram(x):
     s = x.series("gpu_vram_mb")
     total = x.sensor("Nvml/gpu_vram_total_mb")
@@ -1195,6 +1269,12 @@ def check_vram(x):
     big = x.leaders_at(t_hi, 5, 4, "MB")
     if big:
         seen.append("The biggest users then: " + ", ".join(big))
+    held = sum(r[5] or 0 for r in x.minute_at(t_hi) or [] if r[2].lower() in MODEL_SERVERS)
+    if held >= 0.5 * total:                                     # (1.6.1)
+        return finding("vram", "Graphics memory", "info", summary + ": mostly a local AI model", "the last 24 hours", seen,
+                       ["A local AI model fills the card on purpose: as much of it as fits. Nothing's wrong, but a game "
+                        "or a video editor has little left while it's loaded: close or unload it first."],
+                       "#processes:vram")
     return finding("vram", "Graphics memory", "warn", summary, "the last 24 hours", seen,
                    ["Lower the game's texture quality or resolution.",
                     "Close programs holding graphics memory in the background (a browser playing video, Discord, OBS): "
@@ -1494,8 +1574,12 @@ def week_lines(x):
     [] for a week with none of them."""
     week = [r for r in x.records if r.get("t") and x.now - r["t"] <= 7 * DAY]
     lines = []
-    offs = [t for t in (parse_iso(p.get("went_down") or "") or parse_iso(p.get("boot") or "") for p in x.power_offs)
-            if t and x.now - t <= 7 * DAY]
+    recent = [(t, p) for t, p in ((parse_iso(p.get("went_down") or "") or parse_iso(p.get("boot") or ""), p)
+                                  for p in x.power_offs if not p.get("mine")) if t and x.now - t <= 7 * DAY]
+    offs = [t for t, p in recent if cause_of(p) != "sleep"]
+    if len(offs) < len(recent):
+        lines.append("it didn't wake from sleep %s" % ("once" if len(recent) - len(offs) == 1 else "%d times" % (
+            len(recent) - len(offs))))
     if offs:
         lines.append("%d power-off%s (the last %s)" % (len(offs), "" if len(offs) == 1 else "s", when(max(offs), x.now)))
     crashes = collections.Counter()
@@ -1534,7 +1618,7 @@ def week_lines(x):
 def run(d):
     x = Inputs(d)
     checks = []
-    steps = [check_problems, check_power_offs, check_ups, check_wall, check_hardware, check_crashes, check_display_resets,
+    steps = [check_problems, check_power_offs, check_wake, check_ups, check_wall, check_hardware, check_crashes, check_display_resets,
              check_drives,
              lambda x: check_temperature(x, "cpu_temp_c", "CPU", 85, 95, 3, CPU_HEAT),
              lambda x: check_temperature(x, "gpu_temp_c", "GPU", 83, 90, 6, GPU_HEAT),

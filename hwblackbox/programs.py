@@ -6,7 +6,7 @@ over every process's CPU time and memory with it). The GPU's come from Windows' 
 Manager's GPU columns use, for any make of GPU), read once a minute on a thread of their own.
 
   logs\programs_YYYYMMDD.csv   timestamp, seconds, program, cpu_s, mem_mb, vram_mb, gpu_pct, processes, pid,
-                               mem_pid, mem_cmd, write_mb
+                               mem_pid, mem_cmd, write_mb, write_pid, write_cmd
 
   timestamp   the end of the minute
   seconds     how long that "minute" was (a little more after a stall)
@@ -26,6 +26,10 @@ Manager's GPU columns use, for any make of GPU), read once a minute on a thread 
               and nothing said who wrote it. (The page file's growth is Windows' own, charged to no program: the disks
               log has its size.)
 
+  write_pid   for a program one of whose processes wrote WRITE_CMD_MB or more in the minute (1.6.1): the one that wrote
+  write_cmd   the most, and its command line (secrets hidden). On 2026-12-23 "python.exe" wrote 45 GB in an hour, and
+              nothing said which script it was.
+
 A text a spreadsheet would take for a formula (=, +, -, @ first) is written with a ' before it, and read without.
 
 A program is written for a minute when it's among the TOP busiest or biggest in any of these (and over that one's
@@ -34,7 +38,8 @@ spent on drivers' interrupts and DPCs, which Windows charges to no process (Task
 "(all)", everything together. A process that ends between two looks loses at most its last 2 s of CPU.
 
 1.0.7 wrote logs\cpu_YYYYMMDD.csv (the CPU alone: timestamp, seconds, program, cpu_s, processes, pid), 1.0.8 to
-1.1.3 these columns without mem_pid and mem_cmd, and 1.1.4 to 1.5.0 without write_mb; read_rows reads all four. On 2026-11-05 a core was kept busy all night by something, and only Windows' running totals were left to
+1.1.3 these columns without mem_pid and mem_cmd, 1.1.4 to 1.5.0 without write_mb, and 1.6.0 without write_pid
+and write_cmd; read_rows reads all five. On 2026-11-05 a core was kept busy all night by something, and only Windows' running totals were left to
 point at the desktop compositor (dwm.exe), most likely: this log shows that kind of thing minute by minute."""
 import collections
 import csv
@@ -52,7 +57,8 @@ from .util import csv_safe, csv_text, ensure_line_end, now_iso, open_log, parse_
 PREFIX = "programs_"
 OLD_PREFIX = "cpu_"                                  # (1.0.7)
 COLUMNS = ["timestamp", "seconds", "program", "cpu_s", "mem_mb", "vram_mb", "gpu_pct", "processes", "pid",
-           "mem_pid", "mem_cmd", "write_mb"]
+           "mem_pid", "mem_cmd", "write_mb", "write_pid", "write_cmd"]
+WRITE_COLUMNS = COLUMNS[:12]                         # (1.6.0)
 CMD_COLUMNS = COLUMNS[:11]                           # (1.1.4 to 1.5.0)
 MID_COLUMNS = COLUMNS[:9]                            # (1.0.8 to 1.1.3)
 OLD_COLUMNS = ["timestamp", "seconds", "program", "cpu_s", "processes", "pid"]
@@ -65,6 +71,7 @@ MIN_MEM_MB = 200
 MIN_VRAM_MB = 64
 MIN_GPU_PCT = 1.0
 MIN_WRITE_MB = 100               # written in the minute
+WRITE_CMD_MB = 200               # a process that wrote this much in the minute gets its command line in the log
 INTERRUPTS = "System interrupts"
 ALL = "(all)"
 RECENT = 60                      # minutes kept in memory (for the incident reports)
@@ -94,6 +101,25 @@ def command_of(pid):
     return cmd[:CMD_CHARS] or None
 
 
+SCRIPT = re.compile(r"""([^\\/"'\s=]+\.(?:pyw?|[mc]?js|ts|ps1|jar|rb|pl|sh|bat|cmd))(?=["'\s)]|$)""", re.IGNORECASE)
+
+
+def script_of(cmd):
+    """The script a command line runs, by its file name alone ("build.py", "-m pytest"), or None: what tells one
+    python.exe or node.exe from another in a few words."""
+    m = SCRIPT.search(cmd or "")
+    if m:
+        return m.group(1)[:60]
+    m = re.search(r"(?:^|\s)-m\s+([\w.]+)", cmd or "")
+    return "-m " + m.group(1)[:56] if m else None
+
+
+def named(program, cmd):
+    """"python.exe (build.py)", or the program alone."""
+    s = script_of(cmd)
+    return "%s (%s)" % (program, s) if s else program
+
+
 def interrupt_seconds():
     """The processors' time on interrupts and DPCs since boot, all of them together (None if Windows won't say)."""
     try:
@@ -108,9 +134,10 @@ def _num(text, kind=float):
 
 
 def read_rows(path):
-    """[(epoch, seconds, program, cpu_s, mem_mb, vram_mb, gpu_pct, processes, pid, mem_pid, mem_cmd, write_mb)] from
-    a day's log, this version's, 1.1.4's to 1.5.0's (no write_mb: None), 1.0.8's to 1.1.3's (no mem_pid or mem_cmd
-    either) or 1.0.7's (no memory or GPU either); damaged rows skipped."""
+    """[(epoch, seconds, program, cpu_s, mem_mb, vram_mb, gpu_pct, processes, pid, mem_pid, mem_cmd, write_mb,
+    write_pid, write_cmd)] from a day's log, this version's, 1.6.0's (no write_pid or write_cmd: None), 1.1.4's to
+    1.5.0's (no write_mb either), 1.0.8's to 1.1.3's (no mem_pid or mem_cmd either) or 1.0.7's (no memory or GPU
+    either); damaged rows skipped."""
     out = []
     last = None
     try:
@@ -123,15 +150,17 @@ def read_rows(path):
                     continue
                 last = t
                 try:
-                    if len(row) in (len(COLUMNS), len(CMD_COLUMNS), len(MID_COLUMNS)):
+                    if len(row) in (len(COLUMNS), len(WRITE_COLUMNS), len(CMD_COLUMNS), len(MID_COLUMNS)):
                         more = (_num(row[9], int), csv_text(row[10]) or None) if len(row) >= len(CMD_COLUMNS) else \
                             (None, None)
-                        wrote = (_num(row[11]),) if len(row) == len(COLUMNS) else (None,)
+                        wrote = (_num(row[11]) if len(row) >= len(WRITE_COLUMNS) else None,)
+                        wrote += (_num(row[12], int), csv_text(row[13]) or None) if len(row) == len(COLUMNS) else \
+                            (None, None)
                         out.append((t, float(row[1]), csv_text(row[2]), float(row[3]), _num(row[4]), _num(row[5]),
                                     _num(row[6]), int(row[7] or 0), _num(row[8], int)) + more + wrote)
                     elif len(row) == len(OLD_COLUMNS):
                         out.append((t, float(row[1]), row[2], float(row[3]), None, None, None, int(row[4] or 0),
-                                    _num(row[5], int), None, None, None))
+                                    _num(row[5], int), None, None, None, None, None))
                 except ValueError:
                     continue
     except OSError:
@@ -216,6 +245,7 @@ class ProgramLog:
         self.prev = None             # the last look: (time.monotonic(), epoch, {pid: (created, CPU time in 100 ns,
         #                              bytes written)})
         self.wrote = collections.Counter()   # program -> bytes written since the minute began
+        self.wrote_by = {}                   # program -> {pid: bytes}, the same by process
         self.began = None            # time.monotonic() of the look the minute began with
         self.irq_mark = None         # interrupt + DPC seconds then
         self.acc = {}                # program -> [CPU time in 100 ns, {pid: CPU time}] since then
@@ -270,6 +300,11 @@ class ProgramLog:
                 used = wrote = 0             # (missing from the last look, yet older than it: not counted)
             if wrote > 0:
                 self.wrote[snap[pid].name] += wrote
+                by = self.wrote_by.setdefault(snap[pid].name, collections.Counter())
+                by[pid] += wrote
+                # (as with the big ones: looked up while it runs, and once)
+                if by[pid] >= WRITE_CMD_MB * 2**20 and (self.cmds.get(pid) or (None,))[0] != created:
+                    self.cmds[pid] = (created, command_of(pid))
             if used > 0:
                 name = snap[pid].name
                 a = self.acc.get(name)
@@ -331,17 +366,20 @@ class ProgramLog:
             pid = max(a[1], key=a[1].get) if a else (self.last.get(name) or (0, None))[1]
             top_b, top_pid = self.mem_top.get(name) or (0, None)
             big = top_b >= BIG_MB * 2**20 and top_pid in self.cmds
+            w_pid, w_cmd = self.top_writer(name)
             rows.append((name, cpu.get(name, 0.0), mem.get(name), None if vram is None else vram.get(name, 0.0),
                          None if gpu is None else gpu.get(name, 0.0), (self.last.get(name) or (0, None))[0], pid,
-                         top_pid if big else None, self.cmds[top_pid][1] if big else None, wrote.get(name, 0.0)))
+                         top_pid if big else None, self.cmds[top_pid][1] if big else None, wrote.get(name, 0.0),
+                         w_pid, w_cmd))
         rows.sort(key=lambda r: (-r[1], -(r[2] or 0)))
-        rows.append((INTERRUPTS, irq_s, None, None, None, 0, None, None, None, None))
+        rows.append((INTERRUPTS, irq_s, None, None, None, 0, None, None, None, None, None, None))
         rows.append((ALL, sum(cpu.values()) + irq_s, sum(mem.values()), None if every is None else every[0],
-                     None if every is None else every[1], len(self.prev[2]), None, None, None, sum(wrote.values())))
+                     None if every is None else every[1], len(self.prev[2]), None, None, None, sum(wrote.values()),
+                     None, None))
         self.write(now_iso(), secs, rows)
         self.recent.append((time.time(), secs, rows))
         self.acc, self.mem, self.mem_top, self.began, self.irq_mark = {}, {}, {}, self.prev[0], irq
-        self.wrote = collections.Counter()
+        self.wrote, self.wrote_by = collections.Counter(), {}
         for pid in [p for p in self.cmds if p not in self.names]:      # (ended)
             del self.cmds[pid]
         return rows
@@ -359,8 +397,8 @@ class ProgramLog:
                 w.writerow(COLUMNS)
             w.writerows([ts, round(secs, 1), csv_safe(name), round(cpu_s, 2), r(mem, 1), r(vram, 1), r(gpu, 1), n,
                          "" if pid is None else pid, "" if mem_pid is None else mem_pid, csv_safe(mem_cmd or ""),
-                         r(wrote, 1)]
-                        for name, cpu_s, mem, vram, gpu, n, pid, mem_pid, mem_cmd, wrote in rows)
+                         r(wrote, 1), "" if w_pid is None else w_pid, csv_safe(w_cmd or "")]
+                        for name, cpu_s, mem, vram, gpu, n, pid, mem_pid, mem_cmd, wrote, w_pid, w_cmd in rows)
         if day != self.day:
             if self.day is not None:            # a new day: the clean-up
                 prune(paths.P.logs, PREFIX, ".csv", self.keep_days)
@@ -373,7 +411,7 @@ class ProgramLog:
         used, secs, procs = collections.Counter(), 0.0, {}
         for _t, s, rows in list(self.recent)[-minutes:]:
             secs += s
-            for name, cpu_s, _m, _v, _g, k, pid, _mp, _mc, _w in rows:
+            for name, cpu_s, _m, _v, _g, k, pid, *_rest in rows:
                 if name != ALL and cpu_s > 0:
                     used[name] += cpu_s
                     procs[name] = (k, pid)
@@ -391,16 +429,29 @@ class ProgramLog:
                        " (%d process%s, the busiest pid %d)" % (k, "" if k == 1 else "es", pid)))
         return out
 
+    def top_writer(self, name):
+        """(pid, its command line) of the program's process that wrote the most this minute, when that was
+        WRITE_CMD_MB or more and its command line was had; else (None, None)."""
+        by = self.wrote_by.get(name)
+        pid, b = by.most_common(1)[0] if by else (None, 0)
+        return (pid, self.cmds[pid][1]) if b >= WRITE_CMD_MB * 2**20 and pid in self.cmds else (None, None)
+
     def writers(self, seconds=180.0, n=3, least_mb=50.0):
         """[(program, MB written)] over the last `seconds` (the minute under way too), the most first: who is filling
-        a drive. Bytes written to anything (a pipe, a device) count too, so it's a pointer, not a proof."""
+        a drive. Named with the script its biggest writer runs, where that's known ("python.exe (build.py)": 1.6.1).
+        Bytes written to anything (a pipe, a device) count too, so it's a pointer, not a proof."""
         cutoff = time.time() - seconds
-        total = collections.Counter()
+        total, cmds = collections.Counter(), {}
         for t, _s, rows in list(self.recent):
             if t >= cutoff:
                 for row in rows:
                     if row[0] not in (ALL, INTERRUPTS) and row[9]:
                         total[row[0]] += row[9]
+                        if row[11] and row[9] > cmds.get(row[0], (0, None))[0]:
+                            cmds[row[0]] = (row[9], row[11])
         for name, b in self.wrote.items():
             total[name] += b / 2**20
-        return [(name, mb) for name, mb in total.most_common(n) if mb >= least_mb]
+            _pid, cmd = self.top_writer(name)
+            if cmd and b / 2**20 > cmds.get(name, (0, None))[0]:
+                cmds[name] = (b / 2**20, cmd)
+        return [(named(name, cmds.get(name, (0, None))[1]), mb) for name, mb in total.most_common(n) if mb >= least_mb]

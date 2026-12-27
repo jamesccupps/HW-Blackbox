@@ -86,9 +86,23 @@ STOP_CODES = {
 }
 
 
+ASLEEP = "didn't come back from it"             # (in the words for a PC that went off in its sleep: diagnose.cause_of)
+
+
+def slept_text(pressed=None):
+    """A PC that went to sleep and never woke, in words. pressed: when the power button was pressed (epoch), if it was."""
+    return "it had gone to sleep%s and %s" % (" (the power button was pressed at %s)" % dt.datetime.fromtimestamp(
+        pressed).strftime("%H:%M:%S") if pressed else "", ASLEEP)
+
+
 def why_41(data):
     """What Windows' Kernel-Power 41 record says about how the PC went off, in words ('' when it says nothing: the power
-    was cut, or the PC froze so hard that nothing was recorded)."""
+    was cut, or the PC froze so hard that nothing was recorded).
+    PowerButtonTimestamp is when the button was last pressed, not that it was held: a short press that puts the PC to
+    sleep sets it too. Until 1.6.1 any press read "held down (a forced power-off)", and a PC that had gone to sleep on
+    2026-12-26 and never woke was counted as one more of its power-offs. So sleep is looked at first (SleepInProgress:
+    the sleep state it was in or on its way to, 4 for S3), and "held down" needs Windows to say so, where it can
+    (LongPowerButtonPressDetected)."""
     data = data or {}
 
     def num(key):
@@ -103,21 +117,29 @@ def why_41(data):
         code = num("BugcheckCode")
         name = STOP_CODES.get(code)
         return "Windows crashed: a blue screen, stop code 0x%08X%s" % (code, " (%s: %s)" % name if name else "")
-    if str(data.get("LongPowerButtonPressDetected")).lower() == "true" or num("PowerButtonTimestamp"):
+    long_press = str(data.get("LongPowerButtonPressDetected")).lower()
+    stamp = num("PowerButtonTimestamp")
+    pressed = stamp / 1e7 - 11644473600 if stamp > 116444736000000000 else None     # (100 ns since 1601, UTC)
+    if long_press == "true":
         return "the power button was held down (a forced power-off)"
     if num("SleepInProgress"):
-        return "it went off going into or coming out of sleep"
+        return slept_text(pressed)
+    if stamp:
+        if long_press == "false" and pressed:
+            return "the power button was pressed at %s, just before: held down, most likely (a forced power-off)" % \
+                dt.datetime.fromtimestamp(pressed).strftime("%H:%M:%S")
+        return "the power button was held down (a forced power-off)"
     if str(data.get("ConnectedStandbyInProgress")).lower() == "true":
         return "it went off while asleep (Modern Standby)"
     return ""
 
 
-def why_near(boot):
-    """why_41 for the Kernel-Power 41 record of one boot (written from 2 minutes before it to 15 after; boot is local
-    time): for the reports from before 1.0.9, which don't say."""
+def why_near(boot, early=2):
+    """why_41 for the Kernel-Power 41 record of one boot (written from `early` minutes before it to 15 after; boot is
+    local time): for the reports from before 1.0.9, which don't say."""
     from .events import newest_event
     lo, hi = [(boot + dt.timedelta(minutes=m)).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-              for m in (-2, 15)]
+              for m in (-early, 15)]
     at, data = newest_event("System", "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41) and "
                                       "TimeCreated[@SystemTime>='%s' and @SystemTime<='%s']]]" % (lo, hi))
     return why_41(data) if at else ""
@@ -286,8 +308,12 @@ def bugcheck_text(rec, dumps):
     return "\n".join(out) + "\n"
 
 
-def _last_record_before(before):
-    """The service's last record before `before` (epoch seconds) from the newest events_*.jsonl files, or None."""
+BACKGROUND = ("mem", "port", "ports", "logs", "watching")     # (records that say nothing of how it went off)
+
+
+def _last_record_before(before, skip=()):
+    """The service's last record before `before` (epoch seconds) from the newest events_*.jsonl files, or None. skip:
+    kinds passed over."""
     try:
         files = sorted(f for f in os.listdir(paths.P.logs) if f.startswith("events_") and f.endswith(".jsonl"))
     except OSError:
@@ -304,7 +330,7 @@ def _last_record_before(before):
             try:
                 rec = json.loads(line)
                 t = parse_iso(rec["ts"])
-                if t is not None and t < before:
+                if t is not None and t < before and rec.get("kind") not in skip:
                     return rec
             except (ValueError, KeyError, TypeError):
                 continue
@@ -389,7 +415,13 @@ def check(boot=None, now=None):
     rails = _tail_rows("rails_", before, 240)
     ends = [rows[-1][0] for rows in (flight, rails) if rows]
     last = max(ends) if ends else None
-    rec = _last_record_before(before)
+    # The last record that says something (until 1.6.1 often the minute's memory line, a second after "going to sleep").
+    # The service hears of a sleep from Windows as it begins: the cause, when the 41 record doesn't have it.
+    rec = _last_record_before(before, BACKGROUND)
+    said_by = "Windows' Kernel-Power 41 record"
+    slept = bool(rec and rec.get("kind") == "power" and rec.get("event") == "going to sleep")
+    if slept and not why and last and abs(last - (parse_iso(rec["ts"]) or 0)) < 120:
+        why, said_by = slept_text(), "Windows' own notice as it went"
     # the hardware's own error records (WHEA) from an hour before it went down to 15 minutes after the boot: a fatal
     # one is written at the boot after the crash it caused
     hw = hardware_records(last - 3600, last + 3600) + hardware_records(b - 120, b + 900) if back and last else \
@@ -418,17 +450,18 @@ def check(boot=None, now=None):
             if not back:
                 f.write("Gap:          %d s\n" % (b - last))
         if rec:
-            said = "a clean shutdown had begun" if rec.get("kind") == "shutdown" else "no shutdown had begun"
+            said = "a clean shutdown had begun" if rec.get("kind") == "shutdown" else "it was going to sleep" if slept \
+                else "no shutdown had begun"
             f.write("Last record:  %s %s (%s)\n" % (rec.get("ts", "?").replace("T", " "), rec.get("kind"), said))
         if why:
-            f.write("Why:          %s  (Windows' Kernel-Power 41 record)\n" % why)
+            f.write("Why:          %s  (%s)\n" % (why, said_by))
         battery = battery_before(flight)
         if battery:
             f.write("Battery:      %s  (the last sample before the gap)\n" % battery)
         # a UPS on USB (from 1.3.0): what it said up to the gap, and its battery after the boot
         try:
             from . import ups
-            ups_line, ups_section = ups.report(before, last, b)
+            ups_line, ups_section = ups.report(before, last, b, why=why)
         except Exception as e:
             ups_line, ups_section = "", "UPS: its readings couldn't be put in (%s: %s)\n" % (type(e).__name__, e)
         if ups_line:
@@ -465,7 +498,7 @@ def check(boot=None, now=None):
         os.fsync(f.fileno())
     try:
         write_json(paths.P.last_incident, {"boot": iso_at(b), "time_of_death": iso_at(last, ms=True) if last else None,
-                                           "incident": name})
+                                           "incident": name, "why": why or None})
     except Exception:
         pass
     global LATER

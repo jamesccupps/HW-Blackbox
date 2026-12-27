@@ -1,7 +1,7 @@
 r"""The apps on the watch list, in every session: when they start and end, with the exit code and what it means, how
 much memory they hold, and an incident report when one crashes or ends badly. Windows' own records too (see events).
 
-Records ("kind"): start, exit, mem (every minute), watching (at start), winevent, and through the ports: ports, port.
+Records ("kind"): start, exit, mem (when it changes), watching (at start), winevent, and through the ports: ports, port.
 Every program's CPU, memory and GPU use, minute by minute, from the same process list: logs\programs_*.csv
 (programs).
 Reports: incidents\incident_<time>_<app>.txt with the record, the last 3 minutes of everything (the service's records,
@@ -64,6 +64,8 @@ def meaning(code):
 # Error-range codes that aren't crashes: Ctrl+C or the console closing (how a console program ends when its session
 # does: on 2026-10-21 a restart wrote an incident for a desktop app's helper), and the app container ending an app.
 NOT_CRASHES = (0xC000013A, 0xCFFFFFFF)
+MEM_EVERY = 1800.0              # the watched apps' memory is written this often at least (s)
+MEM_MOVED = (32, 0.10)          # ... and when one moved by 32 MB and a tenth of what it was
 REPORTS_PER_HOUR = 20
 FLOOD = 30                  # records of one kind of Windows record an hour, at most
 APP_REPORT = re.compile(r"incident_(\d{8})_\d{6}_.+\.txt$")     # (a power-off report has no app name)
@@ -110,6 +112,7 @@ class Watcher:
         self.reports_seen = SeenReports(paths.P.reports_seen)    # (Windows' error reports already recorded)
         self.last_incident = {}
         self.reports = collections.deque()                  # when the app reports of the last hour were written
+        self.mem_said = (-1e9, {})              # the last "mem" record: (time.monotonic(), {app/pid: MB})
         self.capped_at = 0
         self.ending = False                                # Windows is shutting down: exits are expected now
         self.signed_out = {}                                # session -> when Windows said it signed out
@@ -315,7 +318,14 @@ class Watcher:
             apps["HW Blackbox service/%d" % os.getpid()] = psutil.Process().memory_info().private // 2**20
         except Exception:
             pass
-        if apps:
+        # Written when an app came or went, or one's memory moved by MEM_MOVED or more, and every MEM_EVERY at least.
+        # Until 1.6.1 it was every minute: nine tenths of the records file, nearly all of it the same numbers again.
+        # (The minute-by-minute history of any program worth it is in the programs log.)
+        now = time.monotonic()
+        then, was = self.mem_said
+        if apps and (now - then >= MEM_EVERY or set(apps) != set(was) or any(
+                abs(mb - was[k]) >= max(MEM_MOVED[0], MEM_MOVED[1] * was[k]) for k, mb in apps.items())):
+            self.mem_said = (now, apps)
             self.jrnl.write("mem", {"private_mb": apps}, hard=False)
 
     def sample_programs(self):

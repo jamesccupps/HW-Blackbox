@@ -114,7 +114,8 @@ driver, and updates itself from its page (decided 2026-11-11). winget would fit 
   and the administrators (`update._admins_folder`). The installer's report goes to `logs\install.txt` in the data
   folder, never TEMP.
 - The page changes nothing but the user's own things, in their own folder: their notification settings and (from
-  1.6.0) their milestones (`milestones.json`: the Power tab's "Mark a change"). Anything needing an admin starts a
+  1.6.0) their milestones (`milestones.json`: the Power tab's "Mark a change") and, from 1.6.1, the power-offs they say
+  were their own doing (`power_offs.json`: "I did this"; the report itself is never touched). Anything needing an admin starts a
   fixed command through Windows' admin prompt (`update.ELEVATED`): the settings' window (`settingsmenu.py`, from
   1.6.0) asks for its values itself, so nothing typed on the page reaches an elevated command. Requests are accepted from the page itself only, and from 1.1.3
   only from programs in the page's own Windows session (`Handler.same_session`: the connection's other end, from
@@ -128,6 +129,11 @@ driver, and updates itself from its page (decided 2026-11-11). winget would fit 
   filled the drive: `disks.DiskWatch.cause`), or said as a time that doesn't move ("since 12 Dec 18:57", not "for
   3 h": "10 min" turning into "3 h" is a new problem to the notifications). `service.note_problems` writes a
   "problem" record when one starts and when it's over, by the same key.
+- How a power-off went is `diagnose.cause_of`, from the report's words (`poweroff.why_41`), and only `diagnose.counts`
+  ones are in the pattern. Windows' Kernel-Power 41 `PowerButtonTimestamp` is the button's last press, not a hold: a
+  short press that starts a sleep sets it too (2026-12-26). Look at `SleepInProgress` first, and call it held down
+  only where `LongPowerButtonPressDetected` says so or isn't there.
+- The ration (`notify.announce`) may delay a problem, never lose it: what it held back isn't marked told.
 - The PC's setup (`setup.py`, from 1.6.0) is read from SMBIOS (`GetSystemFirmwareTable`) and the registry: no driver,
   no WMI, nothing written to the hardware. Only a new BIOS or a different memory setup is a milestone
   (`setup.MILESTONE`): a graphics driver or Windows' monthly update is a record, or the charts would fill with marks.

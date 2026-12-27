@@ -52,6 +52,13 @@ EVERY_KIND = 600                 # seconds between two of the same kind
 EVERY = {"ups": 60}              # ... or this, for these kinds
 PER_HOUR = 6
 PROBLEM_AFTER = 60               # seconds a problem must last before it's announced
+# (1.6.1) Problems that can't wait for the ration: told at once, whatever was told just before. On 2026-12-23 the
+# drive was "filling up fast" at 10:03 and "almost full: 0.2 GB free" a minute later: the second was within the first
+# one's ten minutes, so it was passed over, and never told.
+URGENT = re.compile(r"is almost full")
+# ... and those told again each day while they last: easy to forget, and they cost something every day
+DAILY = re.compile(r"UPS isn't being read|is almost full")
+AGAIN_AFTER = 86400
 CREATE_NO_WINDOW = 0x08000000
 # a measurement in a problem's words: a number with its unit ("3 min", "41.2 GB", "25 s", "2 programs"). A number
 # without one is part of what the problem is about (a port, "disk 1", a chip's name) and stays.
@@ -59,9 +66,15 @@ MEASURE = re.compile(r"\d+(?:\.\d+)?(?=\s*(?:min|s|h|GB|MB|KB|TB|%|days?|hours?|
                      r"(?![A-Za-z]))")
 
 
+# a length of time, in one unit or two ("57 min", "1 h 00 min", "25 s"): one measurement, whatever its units. Until
+# 1.6.1 "gone in 57 min" turning into "gone in 1 h 00 min" was a new problem, told again. (# : a key made before.)
+LASTED = re.compile(r"(?:\d+(?:\.\d+)?|#)\s*(?:days?|hours?|h|minutes?|min|seconds?|s)(?![A-Za-z])"
+                    r"(?:\s+(?:\d+|#)\s*(?:hours?|h|minutes?|min|seconds?|s)(?![A-Za-z]))*")
+
+
 def problem_key(text):
     """A problem as the notifications know it: its words with the measurements taken out."""
-    return MEASURE.sub("#", str(text))
+    return MEASURE.sub("#", LASTED.sub("# min", str(text)))
 SCRIPT = r"""$ErrorActionPreference = 'Stop'
 [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
 [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
@@ -158,6 +171,7 @@ class Notifier:
         self.sent = collections.deque()        # when each one was shown, the last hour
         self.last_of = {}                      # kind -> when one was last shown
         self.problems_since = {}               # problem's key -> when it was first seen (this run)
+        self.held = False                      # the last announce() was held back by the ration (not turned off)
 
     def link(self, where):
         return "http://127.0.0.1:%d/#%s" % (self.port, where) if self.port else None
@@ -188,8 +202,11 @@ class Notifier:
         on = user_settings(self.folder)
         shown = []
         if new["power_off"] and new["power_off"] != self.seen.get("power_off"):
-            shown += self.announce("power_off", on, "The PC went off without shutting down",
-                                   "HW Blackbox wrote a report with the last readings before it.",
+            slept = "gone to sleep" in str(((status or {}).get("last_dirty_shutdown") or {}).get("why") or "")
+            shown += self.announce("power_off", on, "The PC didn't come back from sleep" if slept else
+                                   "The PC went off without shutting down",
+                                   "It started from scratch. HW Blackbox wrote a report with the last readings before it."
+                                   if slept else "HW Blackbox wrote a report with the last readings before it.",
                                    "incidents:%s" % new["power_off"])
         if new["crash"] and new["crash"] != self.seen.get("crash"):
             when, _, what = new["crash"].partition(": ")
@@ -206,12 +223,26 @@ class Notifier:
         if new["ups"] and new["ups"] != self.seen.get("ups"):
             n = ((status or {}).get("ups") or {}).get("notice") or {}
             shown += self.announce("ups", on, n.get("title") or "The UPS", n.get("body") or "", "overview")
+            if self.held:                      # (1.6.1: told when the minute is up: "the wall power is back" matters)
+                new["ups"] = self.seen.get("ups")
         # (what was told before 1.2.0 was kept by the whole text: known by its key now, so a problem with fixed words
         # that was announced isn't announced again)
         told = {problem_key(p) for p in self.seen.get("problems") or []}
-        for k in lasting:
-            if k not in told:
-                shown += self.announce("problem", on, "HW Blackbox: a problem", words[k], "overview")
+        told_when = {k: t for k, t in (self.seen.get("problems_at") or {}).items() if isinstance(t, (int, float))} \
+            if isinstance(self.seen.get("problems_at"), dict) else {}
+        waiting = set()                        # (held back by the ration: told later, if they're still there. Until
+        #                                         1.6.1 they were taken as told.)
+        for k in sorted(lasting, key=lambda k: (not URGENT.search(k), k)):
+            again = k in told and DAILY.search(k) and now - told_when.setdefault(k, now) >= AGAIN_AFTER
+            if k in told and not again:
+                continue
+            shown += self.announce("problem", on, "HW Blackbox: still a problem" if again else "HW Blackbox: a problem",
+                                   words[k], "overview", urgent=bool(URGENT.search(k)))
+            if self.held:
+                if k not in told:
+                    waiting.add(k)
+            else:
+                told_when[k] = now
         told_at = self.seen.get("update_at") if new["update"] == self.seen.get("update") else None
         if new["update"] and new["update"] != self.seen.get("update"):
             shown += self.announce("update", on, "HW Blackbox %s is out" % new["update"],
@@ -228,7 +259,8 @@ class Notifier:
             told_at = time.time()             # (told before 1.6.0, which kept no time: the week starts now)
         # (what was told and is still there stays told: until 1.2.0 a restart of the agent forgot it, since this run
         # hadn't seen it last a minute yet, and the problem was told again a minute later)
-        self.seen = dict(new, problems=sorted(set(lasting) | {k for k in told if k in words}),
+        known = (set(lasting) | {k for k in told if k in words}) - waiting
+        self.seen = dict(new, problems=sorted(known), problems_at={k: t for k, t in told_when.items() if k in known},
                          update_at=told_at if new["update"] else None, weekly_at=self.seen.get("weekly_at"))
         self.save()
         return shown
@@ -255,13 +287,18 @@ class Notifier:
         self.save()
         return shown
 
-    def announce(self, kind, on, title, body, where):
-        """Show it, if this kind is on and within the ration. Returns [title] when shown."""
+    def announce(self, kind, on, title, body, where, urgent=False):
+        """Show it, if this kind is on and within the ration (urgent: whatever the ration says). Returns [title] when
+        shown; self.held says that the ration held it back."""
         now = self.clock()
+        self.held = False
         while self.sent and now - self.sent[0] > 3600:
             self.sent.popleft()
-        if not on.get(kind) or len(self.sent) >= PER_HOUR or \
-                now - self.last_of.get(kind, -1e9) < EVERY.get(kind, EVERY_KIND):
+        if not on.get(kind):
+            return []
+        if not urgent and (len(self.sent) >= PER_HOUR or
+                           now - self.last_of.get(kind, -1e9) < EVERY.get(kind, EVERY_KIND)):
+            self.held = True
             return []
         self.sent.append(now)
         self.last_of[kind] = now
